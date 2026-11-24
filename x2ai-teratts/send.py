@@ -34,6 +34,10 @@ def main() -> int:
             "duration_scale": scale,
             "emotion": (os.environ.get("X2AI_TTS_EMOTION") or "").strip() or None,
             "kind": (os.environ.get("X2AI_TTS_KIND") or "").strip() or None,
+            # Признак субагента: сервер пишет спрайт при реальном старте звука.
+            "sub": os.environ.get("X2AI_TTS_SUB") == "1",
+            "sub_host": os.environ.get("X2AI_TTS_SUB_HOST") or "",
+            "sub_voice": os.environ.get("X2AI_TTS_SUB_VOICE") or "",
         }
     ).encode() + b"\n"
 

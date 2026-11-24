@@ -115,7 +115,9 @@ def main() -> int:
             if voices:
                 file.write_text(json.dumps(voices, ensure_ascii=False), encoding="utf-8")
                 print(f"{pack_dir.name}: собран sprites.json из PNG")
-        if not voices:
+        # Пустой пак всё равно держим, если у него есть characters.json
+        # (например, пак «Пользовательские» до первого персонажа).
+        if not voices and not (pack_dir / "characters.json").exists():
             continue
         # Кадры из двух состояний (покой + любой рот) тоже рабочие.
         norm: dict[str, dict[str, str]] = {}

@@ -24,6 +24,7 @@ cp plugins/x2ai-avatar/gui-experimental.cjs ~/.config/opencode/plugins/x2ai-avat
 cp -R plugins/x2ai-avatar/packs ~/.config/opencode/plugins/x2ai-avatar/  # кадры паков
 cp plugins/x2ai-tts-done.js ~/.config/opencode/plugins/
 cp x2ai-teratts/server.py ~/.config/opencode/x2ai-teratts/   # если менялся сервер
+cp x2ai-teratts/send.py ~/.config/opencode/x2ai-teratts/     # если менялся мост env→JSON
 pkill -x x2ai-voice                                          # перезапуск TTS
 python3 tools/smoke.py                                       # ждём «Всё в порядке»
 ```
@@ -157,3 +158,61 @@ python3 tools/smoke.py                                       # ждём «Всё
     `VOICE_ALIAS` (иначе `charVoice` отдаёт неизвестный id), а его ключ
     `px_<id>` — в `clicks.json`; `clicks.json` — только `{text}`,
     предгенерированного аудио в плагине больше нет.
+32. **Три настройки звука — на окно, а не глобально.** `mute` в
+    `x2ai-muted.json` (`bySid`), «озвучка ответа» `mode` и «озвучка
+    рассуждений» `reason` — в `x2ai-speech-by-sid.json` = `{sid:{mode,reason}}`;
+    глобальный `x2ai-speech.json` хранит только дефолт для чатов без записи
+    (плюс speed/quiet/lang/keepAlive). `readSpeech(sid)`/`readReason(sid)`
+    берут per-sid с фолбэком; ВСЕ `POST /speech` из GUI обязаны слать
+    `sid`, иначе запись уйдёт в общий дефолт и одно окно заглушит остальные.
+    При смене вкладки `speechLoaded=false` — перечитать настройки нового чата.
+    Субагент наследует настройки `hostOf(sid)` (окна-родителя), поэтому mute
+    окна глушит только его персонажа и его собственных субагентов.
+33. **Окно-хозяин субагента** (`hostOf(sid)` в `x2ai-tts-done.js`): три
+    источника — карта `parents` из `POST /open` (GUI из `ctx.sessions.list()`),
+    события `session.created/updated` с `parentID` →
+    `x2ai-subagent-parents.json`, и фолбэк: говорящий, которого НЕТ в
+    `ids` из `x2ai-open-sessions.json`, тянется к свежему окну из
+    `x2ai-active-windows.json` (окна, опрашивающие `/state?sid=`).
+    Дочерние сессии субагентов в список вкладок окна не попадают — на этом
+    и основан фолбэк. Не писать настройки по `sid` субагента напрямую: только
+    по `host`.
+34. **Состояние речи субагента — ОТДЕЛЬНЫЙ файл** `x2ai-subagent.state`
+    (`{speaking,sid,host,voice,text,kind,at,ms}`). Общий `x2ai-teratts.state`
+    основной чат перезаписывает своими рассуждениями каждую секунду, поэтому
+    без отдельного канала `sub` в окне почти не появлялся. Плагин больше НЕ
+    пишет канал при постановке в очередь: `speakTera()` передаёт в env
+    `X2AI_TTS_SUB=1`, `X2AI_TTS_SUB_HOST`, `X2AI_TTS_SUB_VOICE` (мост
+    `send.py` → JSON серверу). Сервер пишет файл в `announce_playback()` —
+    в момент реального старта проигрывания, с `at=time.time()` и
+    `ms=int(audio_s*1000)`; по окончании звука и при стопе канал гаснет
+    (`hide_sub_state`; стоп по sid окна глушит и его субагентов).
+    `clearSubState()` из `stopTts()` — страховка.
+    `/state` отдаёт `sub` с собственными `speaking/ms/at/text`; GUI в
+    `pollBridge` даёт ему ПРИОРИТЕТ над `state.speaking && mine`, основной
+    спрайт при этом стоит `closed`. Вылезающий спрайт (`subBox/subImg`)
+    выезжает ЦЕЛИКОМ: `translateY(100%)` → `translateY(0)` за 240 мс,
+    `bottom:2px`. Сторона — ПРОТИВОПОЛОЖНАЯ основному персонажу:
+    `box.style.left === "auto"` (основной справа) → субагент `left:10px`,
+    иначе `right:10px` (`placeSub()` + `subOnRight`). Зеркала
+    `MIRROR_CHARS`/`MIRROR_LEFT_CHARS` применяются к `subImg` по стороне
+    СУБАГЕНТА (`applySubMirror()`), а не основного. `setVisible` гасит
+    `subBox` вместе с плагином. Партитуру рта считаем на
+    `planMs = Math.min(total, 12000)`: иначе длинный канал размазывает
+    кадры на секунды и рот выглядит неподвижным, хотя скрытие идёт по
+    реальному `total`. Масштаб субагента — `SUB_SCALE = 0.5` (вдвое меньше
+    основного), применяется и в CSS `height`, и в пересчёте на `load` по
+    `naturalHeight`; без второго места кадр 336 px снова раздувался бы.
+    **Ловушка:** сервер отдаёт базовый голос без префикса (`fx_demoness`),
+    а кадры в `PACK_INDEX` лежат под `px_fx_demoness`. `packKey()` НЕ добавит
+    `px_`, если голос отсутствует в активном паке — `frame()` вернёт
+    прозрачный `EMPTY_FRAME` и спрайт «вылезет», но будет невидимым.
+    Поэтому `subVoiceInfo(voiceId)` ищет ключ прямо по манифесту (пробуя
+    `px_<голос>` и без префикса) и сразу возвращает пак-владельца для
+    `ensurePack`. `subVoice` хранит НОРМАЛИЗОВАННЫЙ ключ кадра, а
+    `subRawVoice` — сырой голос от сервера; все guard'ы и сравнения в
+    `pollBridge` обязаны использовать `subRawVoice`, иначе сравнение
+    `px_fx_demoness !== fx_demoness` всегда истинно и `.then()` после
+    `ensurePack` делает ранний `return` (кадр и анимация не запускаются).
+    Диагностика — `POST /subdebug` → `SUBDBG:` в логе плагина (у GUI-бандла
+    нет своих логов, а `.catch(() => {})` на `/state` глотает исключения).

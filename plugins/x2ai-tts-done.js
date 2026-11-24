@@ -368,8 +368,34 @@ const OFF_FILE = `${process.env.HOME}/.config/opencode/x2ai-tts-done.disabled`;
 // Режим озвучки ответа: full (читать целиком) | summary (пересказ) | silent (молчать).
 // Файл общий с панелью персонажа, поэтому читаем его на каждый ответ.
 const SPEECH_FILE = `${process.env.HOME}/.config/opencode/x2ai-speech.json`;
+// «Озвучка ответа» и «озвучка рассуждений» — настройки ОКНА, а не общие:
+// выключив их в одном чате, соседние окна не должны онеметь. Глобальный
+// файл остаётся дефолтом для чатов без своей записи.
+const SPEECH_BY_SID = `${process.env.HOME}/.config/opencode/x2ai-speech-by-sid.json`;
 const SPEECH_MODES = ["full", "summary", "silent"];
-function readSpeech() {
+function speechForSid(sid) {
+  const key = String(sid || "");
+  if (!key) return {};
+  try {
+    const map = JSON.parse(fs.readFileSync(SPEECH_BY_SID, "utf8")) || {};
+    const rec = map[key];
+    return rec && typeof rec === "object" ? rec : {};
+  } catch (e) {
+    return {};
+  }
+}
+function writeSpeechForSid(sid, patch) {
+  const key = String(sid || "");
+  if (!key) return;
+  let map = {};
+  try { map = JSON.parse(fs.readFileSync(SPEECH_BY_SID, "utf8")) || {}; } catch (e) {}
+  const rec = map[key] && typeof map[key] === "object" ? map[key] : {};
+  map[key] = { ...rec, ...patch };
+  try { fs.writeFileSync(SPEECH_BY_SID, JSON.stringify(map)); } catch (e) {}
+}
+function readSpeech(sid) {
+  const own = speechForSid(sid);
+  if (SPEECH_MODES.includes(own.mode)) return own.mode;
   const value = readJsonCached(SPEECH_FILE);
   const mode = value && typeof value.mode === "string" ? value.mode : "";
   return SPEECH_MODES.includes(mode) ? mode : "summary";
@@ -404,8 +430,11 @@ function readQuiet() {
 // Озвучка рассуждений: off | brief | full, плюс перевод на русский.
 const REASON_MODES = ["off", "brief", "full"];
 const REASON_DEFAULT = { mode: "off", translate: true };
-function readReason() {
-  const r = readJsonCached(SPEECH_FILE)?.reason;
+function readReason(sid) {
+  const own = speechForSid(sid).reason;
+  const r = own && typeof own === "object"
+    ? own
+    : readJsonCached(SPEECH_FILE)?.reason;
   if (!r || typeof r !== "object") return { ...REASON_DEFAULT };
   return {
     mode: REASON_MODES.includes(r.mode) ? r.mode : REASON_DEFAULT.mode,
@@ -508,6 +537,123 @@ function tabOpen(sid) {
   if (!ids.length) return true;
   if (Date.now() - (Number(reg.at) || 0) > OPEN_TTL) return true;
   return ids.includes(sid);
+}
+
+// Окно-хозяин сессии: поднимаемся по карте «дочерняя → родитель» до корня.
+// Субагент (task) — отдельная сессия со своим sessionID, но настройки звука
+// (mute, озвучка ответа, озвучка рассуждений) он наследует от окна, которое
+// его вызвало. Карту шлёт GUI в POST /open (ctx.sessions.list знает parentID).
+// Второй источник связи: session.created / session.updated с parentID. GUI
+// может не отдать parentID, а события его обычно несут. Плагин перезагружается
+// на каждом шаге, поэтому карта живёт в файле, а не в памяти.
+const PARENTS_FILE = `${process.env.HOME}/.config/opencode/x2ai-subagent-parents.json`;
+function learnParent(child, parent) {
+  const c = String(child || "");
+  const p = String(parent || "");
+  if (!/^ses_[A-Za-z0-9]+$/.test(c) || !/^ses_[A-Za-z0-9]+$/.test(p) || c === p) return;
+  try {
+    const map = JSON.parse(fs.readFileSync(PARENTS_FILE, "utf8")) || {};
+    if (map[c] === p) return;
+    map[c] = p;
+    fs.writeFileSync(PARENTS_FILE, JSON.stringify(map));
+  } catch (e) {
+    try { fs.writeFileSync(PARENTS_FILE, JSON.stringify({ [c]: p })); } catch (e2) {}
+  }
+}
+// Окна, которые сейчас опрашивают /state?sid=. Плагин перезагружается на
+// каждом шаге, поэтому держим список в файле. Это запасной способ понять,
+// в каком окне вызвали субагента, когда parentID недоступен.
+const ACTIVE_FILE = `${process.env.HOME}/.config/opencode/x2ai-active-windows.json`;
+const ACTIVE_TTL = 60000;
+function activeWindows() {
+  let map = {};
+  try {
+    map = JSON.parse(fs.readFileSync(ACTIVE_FILE, "utf8")) || {};
+  } catch (e) {
+    return {};
+  }
+  const now = Date.now();
+  const out = {};
+  for (const [sid, at] of Object.entries(map)) {
+    if (/^ses_[A-Za-z0-9]+$/.test(sid) && now - (Number(at) || 0) < ACTIVE_TTL) {
+      out[sid] = Number(at) || 0;
+    }
+  }
+  return out;
+}
+function noteActiveWindow(sid) {
+  const s = String(sid || "");
+  if (!/^ses_[A-Za-z0-9]+$/.test(s)) return;
+  const map = activeWindows();
+  // /state дёргается чаще нескольких раз в секунду — файл не трогаем зря.
+  if (Date.now() - (Number(map[s]) || 0) < 2000) return;
+  map[s] = Date.now();
+  try {
+    fs.writeFileSync(ACTIVE_FILE, JSON.stringify(map));
+  } catch (e) {}
+}
+// Состояние речи субагента живёт ОТДЕЛЬНО от общего state. Иначе основной
+// чат, который параллельно сыплет рассуждениями, перезаписывает state.sid,
+// и окно почти никогда не видит, что говорит субагент.
+const SUB_STATE_FILE = `${process.env.HOME}/.config/opencode/x2ai-subagent.state`;
+function clearSubState(sid) {
+  try {
+    const cur = JSON.parse(fs.readFileSync(SUB_STATE_FILE, "utf8")) || {};
+    // Гасим только свою реплику (или реплики своего окна-хозяина).
+    if (!sid || cur.sid === sid || cur.host === sid) {
+      fs.writeFileSync(SUB_STATE_FILE, JSON.stringify({ ...cur, speaking: false, ms: 0, at: Date.now() / 1000 }));
+    }
+  } catch (e) {}
+}
+function readSubState() {
+  try {
+    const r = JSON.parse(fs.readFileSync(SUB_STATE_FILE, "utf8"));
+    if (!r || !r.sid || !r.host) return null;
+    const left = Math.max(0, Math.round(Number(r.at || 0) * 1000 + Number(r.ms || 0) - Date.now()));
+    return { ...r, speaking: left > 0, ms: left };
+  } catch (e) {
+    return null;
+  }
+}
+
+function hostOf(sid) {
+  const start = String(sid || "");
+  if (!start) return start;
+  // 1. Явная карта «дочерняя → родитель» (GUI / session.created).
+  const parents = {};
+  try {
+    const reg = JSON.parse(fs.readFileSync(OPEN_FILE, "utf8"));
+    if (reg && reg.parents && typeof reg.parents === "object") Object.assign(parents, reg.parents);
+  } catch (e) {}
+  try {
+    const ev = JSON.parse(fs.readFileSync(PARENTS_FILE, "utf8"));
+    if (ev && typeof ev === "object") Object.assign(parents, ev);
+  } catch (e) {}
+  if (parents[start]) {
+    let cur = start;
+    const seen = new Set([cur]);
+    for (let i = 0; i < 8; i++) {
+      const up = String(parents[cur] || "");
+      if (!up || seen.has(up)) break;
+      seen.add(up);
+      cur = up;
+    }
+    return cur;
+  }
+  // 2. Субагент виден как сессия, которой НЕТ среди вкладок окна (/open).
+  // tab-сессии пользователя там есть, дочерние task-сессии — нет.
+  let ids = [];
+  try {
+    const reg = JSON.parse(fs.readFileSync(OPEN_FILE, "utf8"));
+    if (reg && Array.isArray(reg.ids)) ids = reg.ids;
+  } catch (e) {}
+  if (ids.length && !ids.includes(start)) {
+    const wins = activeWindows();
+    const keys = Object.keys(wins).filter((k) => k !== start);
+    if (keys.length === 1) return keys[0];
+    if (keys.length > 1) return keys.sort((a, b) => wins[b] - wins[a])[0];
+  }
+  return start;
 }
 
 function inQuietHours() {
@@ -1338,15 +1484,19 @@ function claimReason(key) {
 const reasonTimers = new Map();
 
 async function speakReason(rsid, rtext) {
-  const reason = readReason();
+  // Все настройки — от окна-хозяина: субагент наследует их, а соседние
+  // вкладки со своими настройками не влияют друг на друга.
+  const rhost = hostOf(rsid);
+  const reason = readReason(rhost);
   if (reason.mode === "off") return;
   // «Озвучка ответа: выключено» главнее пузыря — молчим полностью.
-  if (readSpeech() === "silent") {
+  if (readSpeech(rhost) === "silent") {
     log("SKIP: reason silent mode");
     return;
   }
   // Вкладку закрыли, пока модель думала: не тратим перевод и не звучим.
-  if (!tabOpen(rsid)) {
+  // Субагент наследует «открытость» и настройки окна-родителя.
+  if (!tabOpen(rhost)) {
     log("SKIP: reason tab closed", rsid || "");
     return;
   }
@@ -1399,9 +1549,10 @@ async function speakReason(rsid, rtext) {
     log("SKIP: reason duplicate");
     return;
   }
-  // Звук выключен (в этом чате) — фразу отдаём окну текстом, как для озвучки.
-  if (readMutedFor(rsid) || inQuietHours()) {
-    noteSilent(out, rsid, "reason");
+  // Звук выключен в окне-хозяине — субагент молчит полностью: без звука,
+  // без пузыря и без вылезающего спрайта (ТЗ: «полностью молчит»).
+  if (readMutedFor(rhost) || inQuietHours()) {
+    if (rhost === rsid) noteSilent(out, rsid, "reason");
     log("SKIP: reason muted, bubble only");
     return;
   }
@@ -1443,6 +1594,18 @@ function speakTera(text, sid, forced, emotion, kind, styleOverride) {
     const env = { ...process.env };
     if (voice) env.X2AI_TTS_VOICE = voice;
     if (sid) env.X2AI_TTS_SID = sid;
+    // Субагент: сервер пишет отдельный канал спрайта при старте проигрывания.
+    // Плагин знает окно-хозяина и голос; оценку по тексту больше не делаем.
+    const shost = hostOf(sid);
+    if (shost && shost !== sid) {
+      env.X2AI_TTS_SUB = "1";
+      env.X2AI_TTS_SUB_HOST = shost;
+      env.X2AI_TTS_SUB_VOICE = String(voice || effectiveVoice(sid)).replace(/^px_/, "");
+    } else {
+      delete env.X2AI_TTS_SUB;
+      delete env.X2AI_TTS_SUB_HOST;
+      delete env.X2AI_TTS_SUB_VOICE;
+    }
     // Общего ползунка темпа больше нет: у каждого персонажа свой (окраска
     // или «Настроить»), а без него — ровно 1.0.
     env.X2AI_TTS_SCALE = String(style.speed || 1);
@@ -1567,7 +1730,8 @@ function speak(text, sid, voice, maxChars = MAX_CHARS, emotion = null, kind = nu
   if (!toSay) return;
   // Вкладку закрыли: ответ и рассуждения закрытого чата молчат, ручные
   // реплики (/say, /test) сюда не идут — они уже из открытого окна.
-  if (!tabOpen(sid)) {
+  // Субагент живёт в окне родителя: проверяем именно его.
+  if (!tabOpen(hostOf(sid))) {
     log("SKIP: tab closed", sid || "");
     return;
   }
@@ -1585,6 +1749,10 @@ function speak(text, sid, voice, maxChars = MAX_CHARS, emotion = null, kind = nu
     return;
   }
   log("SPEAK:", toSay.slice(0, 100));
+  // Субагент: плагин НЕ пишет sub-state сам. Признак уходит в TTS-сервер,
+  // который отметит спрайт только когда звук реально начнёт проигрываться
+  // (и с настоящей длительностью). Иначе спрайт вылезал на этапе очереди
+  // и исчезал раньше, чем субагент успевал заговорить.
   // TeraTTS главный; если его нет — аварийный системный голос, чтобы чат
   // не замолкал совсем (губы при этом не двигаются).
   if (!speakTera(toSay, sid, voice, emotion, kind, styleOverride)) {
@@ -1747,6 +1915,7 @@ function startBridge(ctx) {
   };
 
   const stopTts = (sid) => {
+    clearSubState(sid || "");
     try {
       const net = require("node:net");
       const socket = net.createConnection("/tmp/x2ai-teratts.sock");
@@ -1764,6 +1933,8 @@ function startBridge(ctx) {
       return;
     }
     if (req.method === "GET" && route === "/state") {
+      // Окно, которое смотрит этот чат, и есть хозяин субагентов.
+      noteActiveWindow(query.get("sid") || "");
       const state = readJson(stateFile) || {};
       const total = Number(state.ms) || 0;
       const at = Number(state.at) || 0;
@@ -1775,6 +1946,23 @@ function startBridge(ctx) {
         kind: state.kind || "",
         text: state.text || "",
         at: Number(state.at) || 0,
+        // Окно показывает вылезающий спрайт субагента, только если sub.host
+        // совпадает с его currentSid — чужой чат не должен «подскакивать».
+        // Берём ОТДЕЛЬНЫЙ канал: общий state основной чат перезаписывает.
+        sub: (() => {
+          const s = readSubState();
+          if (!s || !s.speaking || !s.sid || !s.host) return null;
+          return {
+            speaking: true,
+            sid: s.sid,
+            host: s.host,
+            voice: s.voice || effectiveVoice(s.sid),
+            text: s.text || "",
+            kind: s.kind || "",
+            ms: s.ms,
+            at: s.at,
+          };
+        })(),
         voices: readVoices(),
         charVoices: readCharVoices(),
         names: readJson(namesFile) || {},
@@ -1874,17 +2062,18 @@ function startBridge(ctx) {
       return;
     }
     if (req.method === "GET" && route === "/speech") {
+      const sid = query.get("sid") || "";
       send(res, 200, {
-        mode: readSpeech(),
+        // Все три настройки звука читаются для ЭТОГО окна.
+        mode: readSpeech(sid),
         modes: SPEECH_MODES,
         speed: readSpeed(),
         quiet: readQuiet(),
-        reason: readReason(),
+        reason: readReason(sid),
         keepAlive: readKeepAlive(),
         lang: readLang(),
         langs: LANGS,
-        // Окно спрашивает про свой чат: у каждого свой mute.
-        muted: readMutedFor(query.get("sid") || ""),
+        muted: readMutedFor(sid),
       });
       return;
     }
@@ -1901,14 +2090,27 @@ function startBridge(ctx) {
     let body = "";
     req.on("data", (chunk) => {
       body += chunk;
-      const limit = route === "/packs/install" ? 40e6 : 1e6;
+      const limit = (route === "/packs/install" || route.startsWith("/packs/user/")) ? 40e6 : 1e6;
       if (body.length > limit) req.destroy();
     });
-    req.on("end", () => {
+    req.on("end", async () => {
       let payload = {};
       try {
         payload = body ? JSON.parse(body) : {};
       } catch (e) {}
+      const runScript = (script, cwd) => new Promise((resolve, reject) => {
+        const child = spawn("python3", [script], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+        let out = ""; let err = "";
+        const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch (e2) {} reject(new Error(script + " таймаут")); }, 180000);
+        child.stdout.on("data", (d) => { out += String(d); });
+        child.stderr.on("data", (d) => { err += String(d); });
+        child.on("error", (e2) => { clearTimeout(timer); reject(e2); });
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          if (code !== 0) reject(new Error(script + " не собрался: " + String(err || out || "").slice(-300)));
+          else resolve();
+        });
+      });
       // Установка стороннего пака: окно присылает файлы папки в base64.
       if (req.method === "POST" && route === "/packs/install") {
         try {
@@ -1920,7 +2122,7 @@ function startBridge(ctx) {
           }
           const name = String(payload.name || "").toLowerCase()
             .replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-          if (!name || ["anime", "pixel", "bit16", "bit16night", "bit16ninety"].includes(name)) {
+          if (!name || ["anime", "pixel", "bit16", "bit16night", "bit16ninety", "userpack"].includes(name)) {
             send(res, 200, { ok: false, error: "недопустимое имя пака" });
             return;
           }
@@ -2005,15 +2207,7 @@ function startBridge(ctx) {
               fs.mkdirSync(path.dirname(out), { recursive: true });
               fs.writeFileSync(out, f.buf);
             }
-            for (const script of scripts) {
-              const r = spawnSync("python3", [script], { cwd: repo, timeout: 180000, encoding: "utf8" });
-              if (r.status !== 0) {
-                const why = String(r.stderr || r.stdout || "").slice(-400) || "код " + r.status;
-                restore();
-                send(res, 200, { ok: false, error: script + " не собрался: " + why });
-                return;
-              }
-            }
+            for (const script of scripts) await runScript(script, repo);
             const live = path.join(os.homedir(), ".config/opencode/plugins/x2ai-avatar");
             fs.copyFileSync(path.join(repo, "plugins/x2ai-avatar/gui-experimental.cjs"), path.join(live, "gui-experimental.cjs"));
             fs.cpSync(path.join(repo, "plugins/x2ai-avatar/packs"), path.join(live, "packs"), { recursive: true });
@@ -2023,6 +2217,131 @@ function startBridge(ctx) {
             restore();
             send(res, 200, { ok: false, error: String(e) });
           }
+        } catch (e) {
+          send(res, 200, { ok: false, error: String(e) });
+        }
+        return;
+      }
+      // Пак «Пользовательские»: персонажи, созданные в окне. Живёт в packs/userpack.
+      if (req.method === "POST" && route.startsWith("/packs/user/")) {
+        try {
+          const repo = process.env.X2AI_REPO || path.join(os.homedir(), "Documents", "x2ai-voice-avatar");
+          const scripts = ["tools/pack_sprites.py", "tools/build.py"];
+          if (scripts.some((s) => !fs.existsSync(path.join(repo, s)))) {
+            send(res, 200, { ok: false, error: "репозиторий плагина не найден: " + repo });
+            return;
+          }
+          const dir = path.join(repo, "packs", "userpack");
+          const spritesFile = path.join(dir, "sprites.json");
+          const charsFile = path.join(dir, "characters.json");
+          const readJson = (f, fallback) => {
+            try { const v = JSON.parse(fs.readFileSync(f, "utf8")); return v && typeof v === "object" ? v : fallback; }
+            catch (e) { return fallback; }
+          };
+          const rebuild = async () => {
+            for (const script of scripts) await runScript(script, repo);
+            const live = path.join(os.homedir(), ".config/opencode/plugins/x2ai-avatar");
+            fs.copyFileSync(path.join(repo, "plugins/x2ai-avatar/gui-experimental.cjs"), path.join(live, "gui-experimental.cjs"));
+            fs.cpSync(path.join(repo, "plugins/x2ai-avatar/packs"), path.join(live, "packs"), { recursive: true });
+          };
+          const id = String(payload.id || "").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+
+          if (route === "/packs/user/add") {
+            if (!id) { send(res, 200, { ok: false, error: "не задан id персонажа" }); return; }
+            const frames = payload.frames && typeof payload.frames === "object" ? payload.frames : {};
+            const uri = (b64) => "data:image/png;base64," + String(b64 || "").replace(/^data:[^,]+,/, "");
+            const entry = {};
+            for (const st of ["closed", "half", "open", "round", "wide", "blink", "idle2"]) {
+              if (typeof frames[st] === "string" && frames[st]) entry[st] = uri(frames[st]);
+            }
+            if (!entry.closed || !["half", "open", "round", "wide"].some((s) => entry[s])) {
+              send(res, 200, { ok: false, error: "нужен closed и хотя бы один кадр разговора" });
+              return;
+            }
+            const sprites = readJson(spritesFile, {});
+            sprites[id] = entry;
+            const chars = readJson(charsFile, { name: "Пользовательские", prefix: "px_", characters: {} });
+            chars.name = "Пользовательские";
+            chars.prefix = "px_";
+            if (!chars.characters || typeof chars.characters !== "object") chars.characters = {};
+            const rec = payload.rec && typeof payload.rec === "object" ? payload.rec : {};
+            rec.pack = "userpack";
+            chars.characters["px_" + id] = rec;
+            fs.mkdirSync(dir, { recursive: true });
+            // Бэкап перед перезаписью, чтобы можно было откатить неудачную сборку.
+            const bk = Date.now();
+            for (const f of [spritesFile, charsFile]) if (fs.existsSync(f)) fs.copyFileSync(f, f + ".bak-" + bk);
+            fs.writeFileSync(spritesFile, JSON.stringify(sprites));
+            fs.writeFileSync(charsFile, JSON.stringify(chars));
+            try {
+              await rebuild();
+              for (const f of [spritesFile, charsFile]) { const b = f + ".bak-" + bk; if (fs.existsSync(b)) fs.rmSync(b, { force: true }); }
+              send(res, 200, { ok: true, id, voice: "px_" + id });
+            } catch (e) {
+              for (const f of [spritesFile, charsFile]) {
+                const b = f + ".bak-" + bk;
+                if (fs.existsSync(b)) fs.renameSync(b, f); else fs.rmSync(f, { force: true });
+              }
+              try { await rebuild(); } catch (e2) {}
+              send(res, 200, { ok: false, error: String(e.message || e) });
+            }
+            return;
+          }
+
+          if (route === "/packs/user/delete") {
+            if (!id) { send(res, 200, { ok: false, error: "не задан id персонажа" }); return; }
+            const sprites = readJson(spritesFile, {});
+            const chars = readJson(charsFile, { characters: {} });
+            if (!sprites[id] && !chars.characters["px_" + id]) {
+              send(res, 200, { ok: false, error: "персонаж не найден" });
+              return;
+            }
+            const bk = Date.now();
+            for (const f of [spritesFile, charsFile]) if (fs.existsSync(f)) fs.copyFileSync(f, f + ".bak-" + bk);
+            delete sprites[id];
+            if (chars.characters) delete chars.characters["px_" + id];
+            fs.writeFileSync(spritesFile, JSON.stringify(sprites));
+            fs.writeFileSync(charsFile, JSON.stringify(chars));
+            try {
+              await rebuild();
+              for (const f of [spritesFile, charsFile]) { const b = f + ".bak-" + bk; if (fs.existsSync(b)) fs.rmSync(b, { force: true }); }
+              send(res, 200, { ok: true, id });
+            } catch (e) {
+              for (const f of [spritesFile, charsFile]) {
+                const b = f + ".bak-" + bk;
+                if (fs.existsSync(b)) fs.renameSync(b, f); else fs.rmSync(f, { force: true });
+              }
+              try { await rebuild(); } catch (e2) {}
+              send(res, 200, { ok: false, error: String(e.message || e) });
+            }
+            return;
+          }
+
+          if (route === "/packs/user/export") {
+            const name = String(payload.name || "x2ai-userpack").toLowerCase()
+              .replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "x2ai-userpack";
+            const sprites = readJson(spritesFile, null);
+            const chars = readJson(charsFile, null);
+            if (!sprites || !chars) { send(res, 200, { ok: false, error: "пак пользователя пуст" }); return; }
+            const out = path.join(os.homedir(), "Downloads", name);
+            fs.mkdirSync(out, { recursive: true });
+            fs.writeFileSync(path.join(out, "sprites.json"), JSON.stringify(sprites, null, 2));
+            fs.writeFileSync(path.join(out, "characters.json"), JSON.stringify(chars, null, 2));
+            // Раскладываем кадры по PNG, чтобы папку можно было и заново импортировать.
+            for (const [voice, states] of Object.entries(sprites)) {
+              for (const [st, dataUri] of Object.entries(states)) {
+                if (typeof dataUri !== "string" || !dataUri.startsWith("data:image/")) continue;
+                const buf = Buffer.from(dataUri.slice(dataUri.indexOf(",") + 1), "base64");
+                const f = path.join(out, voice, st + ".png");
+                fs.mkdirSync(path.dirname(f), { recursive: true });
+                fs.writeFileSync(f, buf);
+              }
+            }
+            send(res, 200, { ok: true, path: out });
+            return;
+          }
+          send(res, 200, { ok: false, error: "неизвестный маршрут" });
+          return;
         } catch (e) {
           send(res, 200, { ok: false, error: String(e) });
         }
@@ -2187,16 +2506,20 @@ function startBridge(ctx) {
         return;
       }
       if (req.method === "POST" && route === "/speech") {
+        const sid = String(payload.sid || "");
         const next = {
-          mode: readSpeech(),
+          mode: readSpeech(sid),
           speed: readSpeed(),
           quiet: readQuiet(),
-          reason: readReason(),
+          reason: readReason(sid),
           keepAlive: readKeepAlive(),
             lang: readLang(),
-          muted: readMutedFor(payload.sid || ""),
+          muted: readMutedFor(sid),
         };
-        if (SPEECH_MODES.includes(payload.mode)) next.mode = payload.mode;
+        // mode/reason/muted пишем ТОЛЬКО этому окну. Без sid (старые
+        // клиенты) — в общий файл как дефолт.
+        const ownPatch = {};
+        if (SPEECH_MODES.includes(payload.mode)) { next.mode = payload.mode; ownPatch.mode = payload.mode; }
         const sp = Number(payload.speed);
         if (Number.isFinite(sp) && sp >= 0.7 && sp <= 1.8) {
           next.speed = Math.round(sp * 100) / 100;
@@ -2209,12 +2532,13 @@ function startBridge(ctx) {
           next.muted = Boolean(payload.muted);
         }
         if (payload.reason && typeof payload.reason === "object") {
-          const cur = next.reason || readReason();
+          const cur = next.reason || readReason(sid);
           next.reason = {
             mode: REASON_MODES.includes(payload.reason.mode) ? payload.reason.mode : cur.mode,
             translate:
               payload.reason.translate === undefined ? cur.translate : Boolean(payload.reason.translate),
           };
+          ownPatch.reason = next.reason;
         }
         if (payload.quiet && typeof payload.quiet === "object") {
           next.quiet = {
@@ -2223,10 +2547,23 @@ function startBridge(ctx) {
             to: validTime(payload.quiet.to) ? payload.quiet.to : next.quiet.to,
           };
         }
-        try {
-          fs.writeFileSync(SPEECH_FILE, JSON.stringify(next, null, 2));
-        } catch (e) {
-          log("SPEECH_WRITE_ERR", String(e));
+        if (sid) {
+          // Глобальный файл = дефолт для чатов БЕЗ своей записи. mode/reason
+          // из этого окна туда не пишем, но и не стираем прежние значения —
+          // иначе соседние вкладки теряли общий дефолт.
+          const prev = readJsonCached(SPEECH_FILE) || {};
+          const global = {
+            mode: prev.mode || "summary",
+            reason: prev.reason || { ...REASON_DEFAULT },
+            speed: next.speed,
+            quiet: next.quiet,
+            keepAlive: next.keepAlive,
+            lang: next.lang,
+          };
+          try { fs.writeFileSync(SPEECH_FILE, JSON.stringify(global, null, 2)); } catch (e) {}
+          if (Object.keys(ownPatch).length) writeSpeechForSid(sid, ownPatch);
+        } else {
+          try { fs.writeFileSync(SPEECH_FILE, JSON.stringify(next, null, 2)); } catch (e) {}
         }
         send(res, 200, { ok: true, ...next, langs: LANGS });
         return;
@@ -2270,7 +2607,7 @@ function startBridge(ctx) {
           return;
         }
         if (token) sayTokens.set(ssid, Math.max(token, sayTokens.get(ssid) || 0));
-        if (readSpeech() === "silent" || inQuietHours()) {
+        if (readSpeech(hostOf(ssid)) === "silent" || inQuietHours()) {
           send(res, 200, { ok: false, reason: "muted" });
           return;
         }
@@ -2344,13 +2681,24 @@ function startBridge(ctx) {
         const ids = Array.isArray(payload.ids)
           ? payload.ids.map((v) => String(v || "").slice(0, 60)).filter(Boolean).slice(0, 200)
           : [];
+        // Дочерние сессии субагентов → их окно-родитель. Пришло от GUI:
+        // ctx.sessions.list() знает parentID, сервер сам из событий его не видит.
+        const rawParents = payload.parents && typeof payload.parents === "object" && !Array.isArray(payload.parents)
+          ? payload.parents
+          : {};
+        const parents = {};
+        for (const [child, parent] of Object.entries(rawParents)) {
+          const c = String(child || "").slice(0, 60);
+          const p = String(parent || "").slice(0, 60);
+          if (/^ses_[A-Za-z0-9]+$/.test(c) && /^ses_[A-Za-z0-9]+$/.test(p) && c !== p) parents[c] = p;
+        }
         let prev = [];
         try {
           const old = JSON.parse(fs.readFileSync(OPEN_FILE, "utf8"));
           prev = old && Array.isArray(old.ids) ? old.ids : [];
         } catch (e) {}
         try {
-          fs.writeFileSync(OPEN_FILE, JSON.stringify({ at: Date.now(), ids }));
+          fs.writeFileSync(OPEN_FILE, JSON.stringify({ at: Date.now(), ids, parents }));
   } catch (e) { log("ERR write: " + (e && e.message)); }
         for (const gone of prev) if (!ids.includes(gone)) stopTts(gone);
         send(res, 200, { ok: true });
@@ -2420,6 +2768,17 @@ module.exports = {
           // Плагин выключен кнопкой питания — ни озвучки, ни реакций.
           if (!enabled()) continue;
 
+          // Связь «родитель → субагент»: у дочерней сессии в событии есть
+          // parentID. Ловим оба варианта формы (data.info / плоский объект).
+          if (type === "session.created" || type === "session.updated") {
+            const info = data.info || data.session || data;
+            const cid = String((info && info.id) || data.sessionID || "");
+            const pid = String(
+              (info && (info.parentID || info.parent_id || info.parent)) || ""
+            );
+            if (cid && pid) learnParent(cid, pid);
+          }
+
           // Диагностика: один раз за жизнь процесса пишем имя каждого события
           // из «исполнительных», чтобы знать, на что можно подписываться.
           if (/execution|message\.created|tool\./.test(String(type))) {
@@ -2468,7 +2827,7 @@ module.exports = {
 
           if (FAILS.has(type)) {
             const fsid = data.sessionID;
-            if (fsid && readSpeech() !== "silent" && !inQuietHours()) {
+            if (fsid && readSpeech(hostOf(fsid)) !== "silent" && !inQuietHours()) {
               log("FAIL:", fsid);
               speak("Что-то пошло не так. Посмотри лог.", fsid, effectiveVoice(fsid), MAX_CHARS, "down");
             }
@@ -2479,7 +2838,7 @@ module.exports = {
             const rsid = data.sessionID;
             const rtext = String(data.text || "").trim();
             if (!rsid || !rtext) continue;
-            if (readReason().mode === "off") continue;
+            if (readReason(hostOf(rsid)).mode === "off") continue;
             // Модель присылает рассуждение кусками: ждём, пока текст перестанет расти.
             const prev = reasonTimers.get(rsid);
             if (prev) clearTimeout(prev);
@@ -2511,7 +2870,7 @@ module.exports = {
           }
           const voice = effectiveVoice(sid);
           const gender = genderOf(voice);
-          const mode = readSpeech();
+          const mode = readSpeech(hostOf(sid));
           // Только «озвучка выключена» глушит полностью; mute — повод показать
           // фразу текстом в пузыре (текст считаем так же, как для голоса).
           if (mode === "silent") {
@@ -2549,9 +2908,12 @@ module.exports = {
             log("SKIP: not " + voiceLang(), summary.slice(0, 60));
             continue;
           }
-          // Звук выключен в этом чате (mute или тихие часы) — отдаём текст в пузырь.
-          if (readMutedFor(sid) || inQuietHours()) {
-            noteSilent(summary, sid, "");
+          // Звук выключен в этом чате (mute или тихие часы) — отдаём текст в
+          // пузырь. У субагента настройки берём от окна-родителя: выключил
+          // звук в окне — субагент молчит и спрайт не вылезает.
+          const ahost = hostOf(sid);
+          if (readMutedFor(ahost) || inQuietHours()) {
+            if (ahost === sid) noteSilent(summary, sid, "");
             log("SKIP: muted, bubble only");
             continue;
           }

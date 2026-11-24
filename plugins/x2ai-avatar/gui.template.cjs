@@ -115,9 +115,10 @@ const HEIGHT = 224; // px на экране (спрайты 336 px)
 
 // Персонажи с обрезанным левым краем кадра (широкие плечи уходят за экран):
 // справа их отражаем по горизонтали, чтобы обрез ушёл за правый край окна.
-const MIRROR_CHARS = new Set(["x2ai_novyi_russkiy", "x2ai_bratok"]);
+const MIRROR_CHARS = new Set(["x2ai_novyi_russkiy", "x2ai_bratok", "x2ai_kibertusya", "px_x2ai_kibertusya"]);
 // Призрак нарисован смотрящей вправо: слева его отражаем, справа — как есть.
-const MIRROR_LEFT_CHARS = new Set(["fx_ghost"]);
+// Тусяпидра обрезана с левого края: слева отражаем, справа — как есть.
+const MIRROR_LEFT_CHARS = new Set(["fx_ghost", "x2ai_tusyapidra", "px_x2ai_tusyapidra"]);
 
 // Размер персонажа настраивается в панели и живёт в localStorage окна.
 const HEIGHT_KEY = "x2ai-avatar:height";
@@ -339,7 +340,14 @@ function restoreProjectPack() {
       const name = projectPack(projectDir);
       if (!name || !packKnown(name) || name === activePack) return false;
       setPack(name, false);
-      return ensurePack(name).then(() => true);
+      return ensurePack(name).then(() => {
+        // Привязка чата могла произойти раньше загрузки кадров — иначе
+        // спрайт остаётся прозрачным (EMPTY_FRAME) до следующей отрисовки.
+        try {
+          apply(resolveVoice(currentSid), true);
+        } catch (e) {}
+        return true;
+      });
     })
     .catch(() => false);
 }
@@ -391,7 +399,19 @@ const TERA_ORDER = [
 const baseVoice = (key) => String(key || "").replace(/^px_/, "");
 const enabledBases = () => {
   const keys = enabledChars();
-  return TERA_ORDER.filter((base) => keys.some((key) => baseVoice(key) === base));
+  if (!keys.length) return TERA_ORDER.slice();
+  // Не только базы из TERA_ORDER: пользовательские паки дают свои id
+  // (px_cybertusya и т.п.). Иначе новые чаты брали голос из чужого пака
+  // и оставались без спрайта.
+  const seen = new Set();
+  const out = [];
+  for (const key of keys) {
+    const base = baseVoice(key);
+    if (seen.has(base)) continue;
+    seen.add(base);
+    out.push(base);
+  }
+  return out;
 };
 
 // Артикуляция: набор кадров рта в порядке «полуоткрыт → открыт → округлён → широко».
@@ -416,13 +436,15 @@ function voiceFor(sid) {
     return base;
   }
   const pack = PACKS[activePack] || {};
-  if (pack[`px_${base}`]) return `px_${base}`;
-  if (pack[base]) return base;
+  const known = PACK_INDEX[activePack] || [];
+  // Кадры грузятся асинхронно, поэтому ключ берём и из манифеста пака.
+  if (pack[`px_${base}`] || known.includes(`px_${base}`)) return `px_${base}`;
+  if (pack[base] || known.includes(base)) return base;
   return base;
 }
 
 // Паки: только собственные арты. Отсутствующий персонаж ищется по всем пакам.
-const PACK_NAMES = { pixel: "16Bit - Аниме", bit16: "16Bit - Кодеры", bit16night: "16Bit - Ночная смена", bit16ninety: "16Bit - Девяностые", [ALL_PACK]: "Все доступные" };
+const PACK_NAMES = { pixel: "16Bit - Аниме", bit16: "16Bit - Кодеры", bit16night: "16Bit - Ночная смена", bit16ninety: "16Bit - Девяностые", userpack: "Пользовательские", [ALL_PACK]: "Все доступные" };
 const PACK_KEY = "x2ai-avatar:pack";
 
 let activePack = "pixel";
@@ -463,6 +485,20 @@ const I18N = {
     "ETH, BNB и другие сети": "ETH, BNB and other EVM chains",
     "Модель не выбрана": "No model selected",
     "← Назад": "← Back",
+    "Добавить пак": "Add pack",
+    "Импортировать": "Import",
+    "Создать персонажа": "Create character",
+    "Удалить персонажа": "Delete character",
+    "Вы уверены?": "Are you sure?",
+    "да": "yes",
+    "нет": "no",
+    "Экспортировать": "Export",
+    "Имя папки для экспорта": "Export folder name",
+    "Пак не установлен": "Pack install failed",
+    "Не удалось создать": "Could not create",
+    "Не удалось экспортировать": "Could not export",
+    "Кадры (покой обязателен, один кадр разговора обязателен)": "Frames (rest and one talk frame required)",
+    "Импортировать папку": "Import folder",
     "Свой характер (пусто — готовый)": "Custom character (empty — preset)",
     "Например: «говори дерзко, подкалывай, но по делу». Пусто — готовый характер.":
 
@@ -793,6 +829,165 @@ function createView(ctx) {
   });
   box.appendChild(img);
 
+  // Спрайт субагента: во время его реплики вылезает снизу поверх основного,
+  // но лишь на 50 % своей высоты, и снова уезжает за нижний край экрана.
+  // Центр по горизонтали ставят на правый край основного спрайта (placeSub).
+  const subBox = document.createElement("div");
+  subBox.style.cssText = [
+    "position:absolute",
+    "bottom:2px",
+    "z-index:5",
+    "pointer-events:none",
+    "line-height:0",
+    // Выезжает ЦЕЛИКОМ из-под нижнего края; сторону ставит placeSub().
+    "transform:translateY(100%)",
+    "transform-origin:50% 100%",
+    // Быстро, но плавно: 240 мс с «выбегом» в конце.
+    "transition:transform 240ms cubic-bezier(.22,.85,.3,1)",
+    "will-change:transform",
+  ].join(";");
+  // Субагент вдвое меньше основного персонажа.
+  const SUB_SCALE = 0.5;
+  const subImg = document.createElement("img");
+  subImg.alt = "";
+  subImg.draggable = false;
+  subImg.style.cssText = [
+    `height:${Math.round(charHeight * SUB_SCALE)}px`,
+    "width:auto",
+    "display:block",
+    "image-rendering:pixelated",
+    "filter:drop-shadow(0 2px 6px rgba(0,0,0,.28))",
+  ].join(";");
+  subImg.addEventListener("load", () => {
+    // Считаем по высоте СВОЕГО кадра, а не основного: у субагента может
+    // быть кадр другой высоты, и spritePx() смотрел бы на чужой img.
+    subImg.style.height = `${Math.round((charHeight * subImg.naturalHeight * SUB_SCALE) / 336)}px`;
+    if (subActive) placeSub();
+  });
+  subBox.appendChild(subImg);
+  root.appendChild(subBox);
+
+  // Состояние вылезающего спрайта. Основной персонаж в это время стоит
+  // покоем: его партитура (speaking/runPlan) не запускается вообще.
+  let subActive = false;
+  let subVoice = "";      // ключ кадра в манифесте (обычно с px_)
+  let subRawVoice = "";   // сырой голос от сервера, для сравнения в poll
+  let subAt = 0;
+  let subTimer = null;
+  let subStep = null;
+  // Сервер отдаёт базовый голос (fx_demoness), а кадры в PACK_INDEX лежат
+  // под px_fx_demoness. packKey() не добавит префикс, если голос отсутствует
+  // в активном паке — тогда frame() вернёт прозрачный EMPTY_FRAME. Ищем ключ
+  // прямо по манифесту и сразу узнаём пак, который надо подгрузить.
+  function subVoiceInfo(voiceId) {
+    const raw = String(voiceId || "").replace(/^px_/, "");
+    const prefixed = "px_" + raw;
+    for (const nm of packList()) {
+      const list = PACK_INDEX[nm] || [];
+      if (list.includes(prefixed)) return { key: prefixed, pack: nm };
+      if (list.includes(raw)) return { key: raw, pack: nm };
+    }
+    return { key: prefixed, pack: "" };
+  }
+  // Сторона субагента: противоположная основному персонажу. Основной справа
+  // (box.style.left === "auto", выставлено applySide) → субагент слева, и
+  // наоборот. Зеркала применяем по тем же правилам MIRROR_CHARS /
+  // MIRROR_LEFT_CHARS, но относительно стороны СУБАГЕНТА.
+  let subOnRight = false;
+  function applySubMirror() {
+    try {
+      const flip = subOnRight ? isMirror(subVoice) : isMirrorLeft(subVoice);
+      subImg.style.scale = flip ? "-1 1" : "";
+    } catch (e) {}
+  }
+  function placeSub() {
+    try {
+      const mainRight = box.style.left === "auto";
+      subOnRight = !mainRight;
+      if (subOnRight) {
+        subBox.style.right = "10px";
+        subBox.style.left = "auto";
+      } else {
+        subBox.style.left = "10px";
+        subBox.style.right = "auto";
+      }
+      applySubMirror();
+    } catch (e) {}
+  }
+  function setSubFrame(st) {
+    subImg.src = frame(subVoice, st);
+  }
+  function hideSub() {
+    if (!subActive) return;
+    subActive = false;
+    if (subTimer) clearTimeout(subTimer);
+    if (subStep) clearTimeout(subStep);
+    subTimer = null;
+    subStep = null;
+    subBox.style.transform = "translateY(100%)";
+  }
+  function showSub(voiceId, ms, text, elapsed) {
+    const info = subVoiceInfo(voiceId);
+    subVoice = info.key;
+    subRawVoice = String(voiceId || "");
+    placeSub();
+    const owner = info.pack;
+    subActive = true;
+    // Не зависим от setVisible: если окно не дернуло refreshVisibility,
+    // subBox остался бы display:none и спрайт не виден.
+    subBox.style.display = "block";
+    const total = ms > 0 ? ms : 9000;
+    const skipMs = Math.max(0, Math.min(Number(elapsed) || 0, total));
+
+    // Пак субагента мог быть не загружен. frame() синхронный — ждём
+    // ensurePack, иначе получим прозрачный EMPTY_FRAME.
+    let ready = Promise.resolve(null);
+    try {
+      if (owner && !PACKS[owner]) ready = ensurePack(owner);
+    } catch (e) {}
+
+    ready.then(() => {
+      // Пока пак грузился могли переключить чат или пришла новая реплика.
+      // Сравниваем СЫРОЙ голос: subVoice уже нормализован в px_-ключ кадра.
+      if (!subActive || subRawVoice !== voiceId) return;
+      setSubFrame("closed");
+      const src = subImg.src || "";
+      // Вылезаем ЦЕЛИКОМ: старт translateY(100%) → translateY(0).
+      // Два кадра — чтобы браузер успел применить стартовое положение.
+      requestAnimationFrame(() => {
+        if (subActive) subBox.style.transform = "translateY(0)";
+      });
+      // Партитуру считаем на разумном отрезке: если канал artificially
+      // длинный (тест/долгий звук), buildTalkPlan размажет кадры на секунды
+      // и рот будет выглядеть неподвижным. Скрытие идёт по реальному total.
+      const planMs = Math.min(total, 12000);
+      const planSkip = Math.min(skipMs, Math.max(0, planMs - 500));
+      const plan = TALKPLAN.buildTalkPlan(text, planMs);
+      const seq = plan ? TALKPLAN.skipPassed(plan, planSkip) : null;
+      if (seq && seq.length) {
+        let i = 0;
+        const step = () => {
+          if (!subActive) return;
+          if (i >= seq.length) { setSubFrame("closed"); return; }
+          const item = seq[i++];
+          setSubFrame(item.frame);
+          subStep = setTimeout(step, item.delay);
+        };
+        step();
+      } else {
+        let k = 0;
+        const step = () => {
+          if (!subActive) return;
+          setSubFrame(TALK[k % TALK.length]);
+          k++;
+          subStep = setTimeout(step, 110);
+        };
+        step();
+      }
+      subTimer = setTimeout(hideSub, Math.max(400, total - skipMs + 350));
+    });
+  }
+
 
   let evCount = 0;
   let lastSid = "";
@@ -1050,14 +1245,14 @@ function createView(ctx) {
     const cs = charSettingsFor(key);
     if (cs.speech && cs.speech !== speechMode) {
       speechMode = cs.speech;
-      bridge("/speech", { mode: speechMode }).catch(() => {});
+      bridge("/speech", { mode: speechMode, sid: currentSid || "" }).catch(() => {});
     }
     sendLimits(key);
     if (cs.reason) {
       const cur = reasonState || { mode: "off", translate: true };
       if (cs.reason.mode !== cur.mode || Boolean(cs.reason.translate) !== Boolean(cur.translate)) {
         reasonState = { mode: cs.reason.mode || "off", translate: cs.reason.translate !== false };
-        bridge("/speech", { reason: reasonState }).catch(() => {});
+        bridge("/speech", { reason: reasonState, sid: currentSid || "" }).catch(() => {});
       }
     }
   }
@@ -1377,7 +1572,7 @@ function createView(ctx) {
     } catch (e) {}
     gear.title = t("Настройки персонажа");
     swapBtn.title = t("Следующий персонаж из пака");
-    bridge("/speech", { lang: code }).catch(() => {});
+    bridge("/speech", { lang: code, sid: currentSid || "" }).catch(() => {});
     if (currentSid) {
       bridge("/voice", voicePayload(currentSid, voice)).catch(() => {});
     }
@@ -1457,6 +1652,45 @@ function createView(ctx) {
       };
       return row;
     };
+
+    // Выбор папки пака: сервер проверит состав, пересоберёт паки и бандл.
+    const importPack = (parent) => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.webkitdirectory = true;
+      input.multiple = true;
+      input.style.display = "none";
+      document.body.appendChild(input);
+      input.addEventListener("change", async () => {
+        const files = Array.from(input.files || []);
+        input.value = "";
+        input.remove();
+        if (!files.length) return;
+        const folder = String(files[0].webkitRelativePath || files[0].name || "").split("/")[0];
+        const name = folder.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+        if (!name) { hint("Не удалось определить имя папки пака", parent); return; }
+        const items = [];
+        for (const f of files) {
+          const parts = String(f.webkitRelativePath || f.name || "").split("/");
+          const rel = parts.slice(1).join("/");
+          if (!rel || !/\.(png|jpe?g|webp|json)$/i.test(rel)) continue;
+          if (parts.some((x) => x === ".." || x.startsWith("."))) continue;
+          const bytes = new Uint8Array(await f.arrayBuffer());
+          let bin = "";
+          for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+          items.push({ path: rel, data: btoa(bin) });
+        }
+        if (!items.length) { hint("В папке нет кадров или JSON пака", parent); return; }
+        const msg = hint("Устанавливаю пак…", parent);
+        try {
+          const r = await bridge("/packs/install", { name, files: items });
+          if (r && r.ok) { location.reload(); return; }
+          msg.textContent = t("Пак не установлен") + ": " + ((r && r.error) || "неизвестная ошибка");
+        } catch (e) { msg.textContent = t("Пак не установлен") + ": " + String(e); }
+      });
+      input.click();
+    };
+
 
     // Ползунок «короче — подробнее»: показывается только при «кратко».
     const detailSlider = (value, onChange) => {
@@ -1679,6 +1913,136 @@ function createView(ctx) {
       ];
       for (const [text, name] of items) menu.appendChild(menuRow(text, () => go({ name })));
       panel.appendChild(menu);
+    } else if (view.name === "packadd") {
+      head("Добавить пак", { name: "chars" });
+      const box = boxEl();
+      hint("Два способа: принести готовую папку пака или собрать своего персонажа по шагам. Все созданные здесь персонажи попадают в пак «Пользовательские».", box);
+      box.appendChild(vRow("Импортировать", false, () => importPack(box)));
+      hint("Импорт: окно выбора папки с sprites.json или PNG-кадрами и characters.json. Сервер проверит состав, установит пак и перезагрузит окно.", box);
+      box.appendChild(vRow("Создать персонажа", false, () => go({ name: "packcreate" })));
+      hint("Создание: загрузите кадры по одному, опишите характер и реплики. Внизу формы — кнопка «Создать персонажа».", box);
+
+    } else if (view.name === "packcreate") {
+      if (!createForm) createForm = {
+        id: "", name: "", nameEn: "", gender: "f", voice: "", temper: "",
+        frames: {}, clicks: "", rageRu: "", rageEn: "",
+        compactRuStart: "", compactRuDone: "", compactEnStart: "", compactEnDone: "", lines: "",
+      };
+      head("Создать персонажа", { name: "packadd" });
+      const box = boxEl();
+      // Форма длинная: держим фиксированную высоту и скроллим внутри,
+      // чтобы панель не растягивалась на весь экран.
+      box.style.maxHeight = "min(420px,60vh)";
+      box.style.overflowY = "auto";
+      box.style.overscrollBehavior = "contain";
+      hint("Все поля необязательны, кроме кадра покоя и хотя бы одного кадра разговора. ⊕ загружает кадр по одному; второй клик заменит его.", box);
+
+      // Поле с подсказкой:单行 input или многострочный textarea.
+      const field = (key, label, desc, multi) => {
+        const wrap = document.createElement("div");
+        wrap.style.cssText = "margin:0 0 7px";
+        const lab = document.createElement("div");
+        lab.textContent = t(label);
+        lab.style.cssText = "font-size:11px;opacity:.75;margin-bottom:2px";
+        const inp = document.createElement(multi ? "textarea" : "input");
+        if (!multi) inp.type = "text";
+        inp.value = createForm[key] || "";
+        inp.style.cssText = [
+          "width:100%", "box-sizing:border-box", "font:inherit", "font-size:11px",
+          "padding:4px 6px", "border-radius:6px", "border:1px solid rgba(255,255,255,.16)",
+          "background:rgba(255,255,255,.05)", "color:inherit", "outline:none",
+          multi ? "min-height:52px;resize:vertical" : "",
+        ].join(";");
+        inp.oninput = () => { createForm[key] = inp.value; };
+        inp.onclick = (ev) => ev.stopPropagation();
+        const hintEl = hint(desc, wrap);
+        wrap.insertBefore(inp, hintEl);
+        wrap.insertBefore(lab, inp);
+        box.appendChild(wrap);
+        return inp;
+      };
+
+      // Кадры: кнопка на каждое состояние.
+      const frameBtn = (st, label) => {
+        const btn = vRow((createForm.frames[st] ? "✓ " : "⊕ ") + label, false, () => {
+          const inp = document.createElement("input");
+          inp.type = "file";
+          inp.accept = "image/png,image/webp,image/jpeg";
+          inp.style.display = "none";
+          document.body.appendChild(inp);
+          inp.addEventListener("change", async () => {
+            const f = inp.files && inp.files[0];
+            inp.remove();
+            if (!f) return;
+            const bytes = new Uint8Array(await f.arrayBuffer());
+            let bin = "";
+            for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+            createForm.frames[st] = btoa(bin);
+            btn.textContent = "✓ " + label;
+          });
+          inp.click();
+        });
+        return btn;
+      };
+      const framesTitle = document.createElement("div");
+      framesTitle.textContent = t("Кадры (покой обязателен, один кадр разговора обязателен)");
+      framesTitle.style.cssText = "font-size:11px;opacity:.75;margin:2px 0 4px";
+      box.appendChild(framesTitle);
+      for (const [st, label] of [
+        ["closed", "покой (closed)"], ["half", "полуоткрыт (half)"], ["open", "открыт (open)"],
+        ["round", "округлый (round)"], ["wide", "широкий (wide)"], ["blink", "моргание (blink)"],
+        ["idle2", "сон (idle2)"],
+      ]) box.appendChild(frameBtn(st, label));
+      hint("blink без файла = кадр покоя, idle2 без файла не используется. Разговор доберёт недостающие кадры из загруженных.", box);
+
+      const idInp = field("id", "id (латиницей)", "Ключ персонажа в панели: например hero. Итоговый голос — px_hero.", false);
+      field("name", "Имя", "Как отображается в списке персонажей.", false);
+      field("nameEn", "Имя (EN)", "Название для англоязычного интерфейса.", false);
+      field("gender", "Пол (m / f)", "m или f — влияет на согласование реплик.", false);
+      field("voice", "Голос", "id стиля TeraTTS. Пусто — базовый голос по полу.", false);
+      field("temper", "Характер", "Как персонаж говорит: манера, слова, типы шуток. Пусто — нейтральный.", true);
+      field("clicks", "Реплики на клик", "По одной строке на фразу; случайная при клике по спрайту.", true);
+      field("rageRu", "Злость (RU)", "По одной строке на фразу; меняют ответ на ошибки.", true);
+      field("rageEn", "Злость (EN)", "То же по-английски.", true);
+      field("compactRuStart", "Компакт старт (RU)", "Фразы начала сжатия контекста, по одной на строку.", true);
+      field("compactRuDone", "Компакт готово (RU)", "Фразы окончания сжатия, по одной на строку.", true);
+      field("compactEnStart", "Компакт старт (EN)", "То же по-английски.", true);
+      field("compactEnDone", "Компакт готово (EN)", "То же по-английски.", true);
+      field("lines", "Приветствия", "Фразы при выборе персонажа, по одной на строку.", true);
+
+      const submit = vRow("Создать персонажа", false, async () => {
+        if (!createForm.frames.closed || !["half", "open", "round", "wide"].some((s) => createForm.frames[s])) {
+          hint("Загрузите кадр покоя и хотя бы один кадр разговора", box);
+          return;
+        }
+        const id = String(createForm.id || "").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+        if (!id) { hint("Укажите id латиницей", box); return; }
+        const split = (s) => String(s || "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+        const rec = {
+          name: createForm.name || id,
+          gender: createForm.gender === "m" ? "m" : "f",
+          clicks: split(createForm.clicks),
+          rage: { ru: split(createForm.rageRu), en: split(createForm.rageEn) },
+          compact: {
+            ru: { start: split(createForm.compactRuStart), done: split(createForm.compactRuDone) },
+            en: { start: split(createForm.compactEnStart), done: split(createForm.compactEnDone) },
+          },
+          lines: split(createForm.lines),
+        };
+        if (createForm.nameEn) rec.nameEn = createForm.nameEn;
+        if (createForm.voice) rec.voice = createForm.voice;
+        if (createForm.temper) rec.temper = createForm.temper;
+        submit.disabled = true;
+        const msg = hint("Создаю персонажа…", box);
+        try {
+          const r = await bridge("/packs/user/add", { id, frames: createForm.frames, rec });
+          if (r && r.ok) { location.reload(); return; }
+          msg.textContent = t("Не удалось создать") + ": " + ((r && r.error) || "неизвестная ошибка");
+        } catch (e) { msg.textContent = t("Не удалось создать") + ": " + String(e); }
+        submit.disabled = false;
+      });
+      submit.style.borderStyle = "dashed";
+      box.appendChild(submit);
     } else if (view.name === "user") {
       head("Данные пользователя");
       const box = boxEl();
@@ -1763,6 +2127,9 @@ function createView(ctx) {
       // со своими включениями и настройками (не наследует настройки паков).
       for (const name of [ALL_PACK, ...packList()]) {
         const count = packVoices(name).length;
+        // Пользовательский пак без персонажей не показываем: он появится
+        // сам, как только в нём будет первый созданный персонаж.
+        if (name === "userpack" && count === 0) continue;
         pList.appendChild(
           vRow(`${t(PACK_NAMES[name] || name)} · ${count}`, name === activePack, () => {
             switchPack(name);
@@ -1770,50 +2137,11 @@ function createView(ctx) {
           }),
         );
       }
-      // Установка своего пака: выбираем папку, сервер проверяет состав и
-      // сам пересобирает паки и бандл. Потом перезагружаем окно.
-      const packInput = document.createElement("input");
-      packInput.type = "file";
-      packInput.webkitdirectory = true;
-      packInput.multiple = true;
-      packInput.style.display = "none";
-      pBody.appendChild(packInput);
-      const addPackBtn = vRow("Добавить пак", false, () => packInput.click());
+      // Кнопка ведёт в подменю «Добавить пак»: импорт готовой папки
+      // или пошаговое создание своего персонажа.
+      const addPackBtn = vRow("Добавить пак", false, () => go({ name: "packadd" }));
       addPackBtn.style.borderStyle = "dashed";
       pList.appendChild(addPackBtn);
-      packInput.addEventListener("change", async () => {
-        const files = Array.from(packInput.files || []);
-        packInput.value = "";
-        if (!files.length) return;
-        const folder = String(files[0].webkitRelativePath || files[0].name || "").split("/")[0];
-        const name = folder.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-        if (!name) { hint("Не удалось определить имя папки пака", pBody); return; }
-        const items = [];
-        for (const f of files) {
-          const parts = String(f.webkitRelativePath || f.name || "").split("/");
-          const rel = parts.slice(1).join("/");
-          if (!rel || !/\.(png|jpe?g|webp|json)$/i.test(rel)) continue;
-          if (parts.some((x) => x === ".." || x.startsWith("."))) continue;
-          const bytes = new Uint8Array(await f.arrayBuffer());
-          let bin = "";
-          for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-          items.push({ path: rel, data: btoa(bin) });
-        }
-        if (!items.length) { hint("В папке нет кадров или JSON пака", pBody); return; }
-        const label = addPackBtn.textContent;
-        addPackBtn.disabled = true;
-        addPackBtn.textContent = "Устанавливаю…";
-        const fail = (msg) => {
-          addPackBtn.disabled = false;
-          addPackBtn.textContent = label;
-          hint("Пак не установлен: " + msg, pBody);
-        };
-        try {
-          const r = await bridge("/packs/install", { name, files: items });
-          if (r && r.ok) { location.reload(); return; }
-          fail((r && r.error) || "неизвестная ошибка");
-        } catch (e) { fail(String(e)); }
-      });
       pBody.appendChild(pList);
       hint("«Все доступные» — персонажи всех паков сразу. Его галочки доступности и настройки персонажей хранятся отдельно и не меняют настройки самих паков.", pBody);
 
@@ -1875,10 +2203,67 @@ function createView(ctx) {
         cfgBtn.onclickAction = () => go({ name: "char", key });
 
         row.append(cb, name, pickBtn, cfgBtn);
+        if (activePack === "userpack") {
+          const delBtn = iconBtn("✕", "Удалить персонажа");
+          delBtn.onclickAction = () => {
+            if (row.querySelector(".x2ai-del-confirm")) return;
+            const confirm = document.createElement("div");
+            confirm.className = "x2ai-del-confirm";
+            confirm.style.cssText = "display:flex;align-items:center;gap:5px;width:100%;padding-top:4px";
+            const q = document.createElement("span");
+            q.textContent = t("Вы уверены?");
+            q.style.cssText = "font-size:10px;opacity:.7;flex:1";
+            const yes = document.createElement("button");
+            yes.type = "button"; yes.textContent = t("да");
+            const no = document.createElement("button");
+            no.type = "button"; no.textContent = t("нет");
+            for (const b of [yes, no]) b.style.cssText = "font:inherit;font-size:10px;padding:2px 7px;border-radius:5px;cursor:pointer;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.06);color:inherit";
+            no.onclick = (ev) => { ev.stopPropagation(); confirm.remove(); };
+            yes.onclick = async (ev) => {
+              ev.stopPropagation();
+              yes.disabled = true;
+              try {
+                const r = await bridge("/packs/user/delete", { id: key.replace(/^px_/, "") });
+                if (r && r.ok) { location.reload(); return; }
+                q.textContent = (r && r.error) || "ошибка удаления";
+              } catch (e) { q.textContent = String(e); }
+              yes.disabled = false;
+            };
+            confirm.append(q, yes, no);
+            row.style.flexWrap = "wrap";
+            row.appendChild(confirm);
+          };
+          row.appendChild(delBtn);
+        }
         list.appendChild(row);
       }
       box.appendChild(list);
       hint("Галочка — персонаж доступен в новых чатах и при смене. Снятая — уже выбранного не убирает.", box);
+
+      // Экспорт пакa пользователя в отдельную папку (для переноса/импорта).
+      if (activePack === "userpack") {
+        const expWrap = document.createElement("div");
+        expWrap.style.cssText = "display:flex;gap:5px;margin-top:6px";
+        const expName = document.createElement("input");
+        expName.type = "text";
+        expName.value = "x2ai-userpack";
+        expName.placeholder = t("Имя папки для экспорта");
+        expName.style.cssText = "flex:1;min-width:0;font:inherit;font-size:11px;padding:3px 6px;border-radius:6px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.05);color:inherit;outline:none";
+        const expBtn = vRow("Экспортировать", false, async () => {
+          const name = expName.value || "x2ai-userpack";
+          expBtn.disabled = true;
+          hint("Экспортирую…", expWrap);
+          try {
+            const r = await bridge("/packs/user/export", { name });
+            const msg = hint(r && r.ok ? ("Готово: " + r.path) : (t("Не удалось экспортировать") + ": " + ((r && r.error) || "неизвестная ошибка")), expWrap);
+            msg.style.cssText = "font-size:10px;opacity:.7;flex-basis:100%";
+          } catch (e) { hint(String(e), expWrap); }
+          expBtn.disabled = false;
+        });
+        expBtn.style.cssText += ";flex:0 0 auto;width:auto";
+        expWrap.append(expName, expBtn);
+        box.appendChild(expWrap);
+      }
 
       // Проекты: у каждого каталога свой пак и свой набор доступных персонажей.
       // «По умолчанию» — общие настройки окна, «Все доступные» — виртуальный пак.
@@ -2434,7 +2819,7 @@ function createView(ctx) {
         saveCharSetting(key, { speech: mode });
         if (key === packKey(voice)) {
           speechMode = mode;
-          bridge("/speech", { mode }).catch(() => {});
+          bridge("/speech", { mode, sid: currentSid || "" }).catch(() => {});
         }
         refreshSpeech();
       };
@@ -2492,7 +2877,7 @@ function createView(ctx) {
         saveCharSetting(key, { reason: next });
         if (key === packKey(voice)) {
           reasonState = next;
-          bridge("/speech", { reason: next }).catch(() => {});
+          bridge("/speech", { reason: next, sid: currentSid || "" }).catch(() => {});
         }
         refreshReason();
       };
@@ -2785,7 +3170,7 @@ function createView(ctx) {
       const saveQuiet = (patch) => {
         quietState = { ...quietState, ...patch };
         refreshQuiet();
-        bridge("/speech", { quiet: quietState }).catch(() => {});
+        bridge("/speech", { quiet: quietState, sid: currentSid || "" }).catch(() => {});
       };
       qToggle.onclick = () => saveQuiet({ on: !quietState.on });
       qFrom.onchange = () => saveQuiet({ from: qFrom.value || quietState.from });
@@ -2819,7 +3204,7 @@ function createView(ctx) {
       memCb.onchange = () => {
         keepAlive = memCb.checked;
         refreshMem();
-        bridge("/speech", { keepAlive }).catch(() => {});
+        bridge("/speech", { keepAlive, sid: currentSid || "" }).catch(() => {});
       };
       refreshMem();
       box.append(memRow, memHint);
@@ -3108,6 +3493,8 @@ function createView(ctx) {
   const PANEL_MEMORY = 5 * 60 * 1000;
   let panelClosedAt = 0;
   let panelView = { name: "root" };
+  // черновик формы «Создать персонажа» — живёт между перерисовками панели.
+  let createForm = null;
   const togglePanel = (on) => {
     const next = on === undefined ? !panelOpen : on;
     if (next && !panelOpen) {
@@ -3170,7 +3557,12 @@ function createView(ctx) {
   // Персонаж показывается только в реальном чате: на Home и в черновике
   // ctx.sessions.current() === undefined, там его нет.
   const setVisible = (on) => {
-    box.style.display = on && pluginOn() ? "flex" : "none";
+    const show = on && pluginOn();
+    box.style.display = show ? "flex" : "none";
+    // Спрайт субагента живёт в root рядом с box и иначе оставался бы на
+    // экране при выключении плагина или закрытии чата.
+    subBox.style.display = show ? "block" : "none";
+    if (!show) hideSub();
   };
   setVisible(false);
 
@@ -3217,31 +3609,45 @@ function createView(ctx) {
   };
   paintPower();
 
+  const syncSession = (session) => {
+    if (!session || !session.id) {
+      setVisible(false);
+      return;
+    }
+    lastSid = session.id;
+    const pkey = projectKeyOf(session);
+    if (pkey && pkey !== projectDir) {
+      projectDir = pkey;
+      const name = projectPack(projectDir);
+      if (name && packKnown(name) && name !== activePack) {
+        setPack(name, false);
+        // Пак грузится асинхронно: без повторной отрисовки персонаж остаётся
+        // прозрачным кадром (EMPTY_FRAME), хотя привязка к чату уже есть.
+        ensurePack(name)
+          .then(() => {
+            if (lastSid === session.id) apply(resolveVoice(session.id), true);
+          })
+          .catch(() => {});
+      }
+      if (panelOpen) renderPanel();
+    }
+    applyForSession(session.id);
+    refreshVisibility();
+  };
   try {
-    createEffect(() => {
-      const session = ctx.sessions.current();
-      if (!session || !session.id) {
-        setVisible(false);
-        return;
-      }
-      lastSid = session.id;
-      const pkey = projectKeyOf(session);
-      if (pkey && pkey !== projectDir) {
-        projectDir = pkey;
-        const name = projectPack(projectDir);
-        if (name && packKnown(name) && name !== activePack) {
-          setPack(name, false);
-          ensurePack(name).then(() => {}).catch(() => {});
-        }
-        if (panelOpen) renderPanel();
-      }
-      applyForSession(session.id);
-      refreshVisibility();
-    });
+    createEffect(() => syncSession(ctx.sessions.current()));
   } catch (e) {}
 
   // side.opened() не всегда реактивен — подстраховываемся дешёвым опросом.
-  const sidePoll = setInterval(refreshVisibility, 500);
+  // Заодно он ловит смену sid: ctx.sessions.current() после первого сообщения
+  // нового чата тоже не всегда реактивен — без этого персонаж не создаётся.
+  const sidePoll = setInterval(() => {
+    refreshVisibility();
+    try {
+      const session = ctx.sessions.current();
+      if (session && session.id && session.id !== lastSid) syncSession(session);
+    } catch (e) {}
+  }, 500);
 
   // --- Настроение: сон при простое, злость при ошибке, звук пробуждения ---
   try {
@@ -3489,6 +3895,9 @@ function createView(ctx) {
     // край окна. У призрака наоборот — отражаем только слева.
     const flip = right ? isMirror(key) : isMirrorLeft(key);
     img.style.scale = flip ? "-1 1" : "";
+    // Субагент привязан к правому краю основного спрайта: при смене стороны
+    // пересчитываем его позицию, иначе он останется на старом краю.
+    if (subActive) placeSub();
   }
 
   const IDLE_MS = 3 * 60 * 1000;
@@ -4624,7 +5033,7 @@ function createView(ctx) {
     return fetch(BRIDGE_URL + route, init).then((r) => r.json());
   }
   bridgeReady = true;
-  bridge("/speech", { lang: activeLang }).catch(() => {});
+  bridge("/speech", { lang: activeLang, sid: currentSid || "" }).catch(() => {});
   // Голоса и готовые характеры нужны раньше, чем откроют их блок: без них
   // в поле характера не подставить описание персонажа плейсхолдером.
   bridge("/voices")
@@ -4645,23 +5054,32 @@ function createView(ctx) {
   const reportOpenTabs = () => {
     if (!bridgeReady) return;
     let ids = [];
+    let parents = {};
     try {
       const list = ctx.sessions.list ? ctx.sessions.list() : null;
       ids = (list || [])
         .map((s) => String((s && (s.id || s.key)) || "").match(/ses_[A-Za-z0-9]+/))
         .filter(Boolean)
         .map((m) => m[0]);
+      // Дочерние сессии (субагенты task) → их родитель. Сервер по этой карте
+      // наследует настройки звука и понимает, в каком окне показать спрайт.
+      for (const s of list || []) {
+        if (!s) continue;
+        const id = String(s.id || s.key || "").match(/ses_[A-Za-z0-9]+/);
+        const up = String(s.parentID || s.parent_id || s.parent || "").match(/ses_[A-Za-z0-9]+/);
+        if (id && up && id[0] !== up[0]) parents[id[0]] = up[0];
+      }
     } catch (e) {
       return;
     }
     // Пустой список — окно ещё не знает своих вкладок: не шлём, иначе
     // сервер на мгновение решит, что открытых чатов нет.
     if (!ids.length) return;
-    const sig = ids.join(",");
+    const sig = ids.join(",") + "|" + JSON.stringify(parents);
     if (sig === openSig && Date.now() - openAt < 5000) return;
     openSig = sig;
     openAt = Date.now();
-    bridge("/open", { ids }).catch(() => {});
+    bridge("/open", { ids, parents }).catch(() => {});
   };
   reportOpenTabs();
   const openTimer = setInterval(reportOpenTabs, 5000);
@@ -4804,6 +5222,9 @@ function createView(ctx) {
         // Сменили чат — старую мысль не показываем: у каждого чата свой пузырь.
         if (currentSid !== bubbleSid) {
           bubbleSid = currentSid;
+          // mode/reason/mute теперь настройки ОКНА: у новой вкладки свои,
+          // перечитаем их с моста, иначе останутся от предыдущего чата.
+          speechLoaded = false;
           lastNoteAt = 0;
           setBubbleText("");
           paintBubble();
@@ -4861,7 +5282,38 @@ function createView(ctx) {
         // Губами двигает только тот чат, чья это озвучка: сервер пишет sid
         // в state-файл, а окно сравнивает его с текущим чатом.
         const mine = !state.sid || !currentSid || state.sid === currentSid;
-        if (state.speaking && mine) {
+        // Субагент нашего окна: у него ОТДЕЛЬНЫЙ канал state.sub, который
+        // основной чат не перезаписывает. Приоритет над любым state.speaking:
+        // пока говорит субагент, основной спрайт стоит покоем.
+        const sub = state.sub && state.sub.speaking && state.sub.host === currentSid
+          ? state.sub
+          : null;
+        if (sub) {
+          try {
+          // Основной персонаж стоит покоем: ни партитуры, ни подскоков.
+          if (bridgeSpeaking) {
+            bridgeSpeaking = false;
+            stopSpeaking();
+          }
+          if (speaking) stopSpeaking();
+          img.src = frame(voice, "closed");
+          const at = Number(sub.at) || 0;
+          const elapsed = at ? Math.max(0, Date.now() - at * 1000) : 0;
+          const total = Number(sub.ms) > 0 ? Number(sub.ms) + elapsed : 9000;
+          if (!subActive || at !== subAt || subRawVoice !== sub.voice) {
+            subAt = at;
+            const line = bubbleLine(sub.text || "");
+            if (line) {
+              setBubbleText(line);
+              bubbleThinking = sub.kind === "reason";
+              bubbleKind = bubbleThinking ? "reason" : "answer";
+              paintBubble();
+            }
+            showSub(sub.voice, total, sub.text || "", elapsed);
+          }
+          } catch (e) {}
+        } else if (state.speaking && mine) {
+          hideSub();
           if (moodState.value === "sleeping") wake();
           const at = Number(state.at) || 0;
           const elapsed = at ? Math.max(0, Date.now() - at * 1000) : 0;
@@ -4882,6 +5334,7 @@ function createView(ctx) {
         } else {
           // Звучит другой чат: если рот уже шёл (переключились посреди фразы),
           // гасим его — иначе артикуляция первого чата продолжается во втором.
+          hideSub();
           if (bridgeSpeaking) {
             bridgeSpeaking = false;
             stopSpeaking();
@@ -4896,7 +5349,7 @@ function createView(ctx) {
     bridgeTimer = setTimeout(() => {
       pollBridge();
       schedulePoll();
-    }, bridgeSpeaking ? 200 : 800);
+    }, bridgeSpeaking || subActive ? 200 : 800);
   };
   schedulePoll();
 

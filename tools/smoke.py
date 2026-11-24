@@ -20,6 +20,7 @@ TTS = ROOT / "plugins" / "x2ai-tts-done.js"
 SPRITES = ROOT / "plugins" / "x2ai-avatar" / "sprites.json"
 LINES = ROOT / "plugins" / "x2ai-avatar" / "lines.json"
 SERVER = ROOT / "x2ai-teratts" / "server.py"
+SEND = ROOT / "x2ai-teratts" / "send.py"
 BRIDGE = "http://127.0.0.1:47821"
 
 problems: list[str] = []
@@ -113,6 +114,11 @@ def check_bundle_markers() -> None:
         "settingsKey",
         "Экспортировать настройки",
         "Импортировать настройки",
+        # Первое сообщение нового чата: привязка + перерисовка после загрузки пака
+        "const syncSession = ",
+        "session.id !== lastSid",
+        "apply(resolveVoice(session.id), true)",
+        "apply(resolveVoice(currentSid), true)",
     ]
     for marker in markers:
         if marker in text:
@@ -207,6 +213,9 @@ def check_tts_markers() -> None:
         "x2ai-open-sessions.json",
         "styleOverride",
         "tempers: TEMPER_TEXT",
+        "X2AI_TTS_SUB_HOST",
+        "X2AI_TTS_SUB_VOICE",
+        "function clearSubState",
     ]
     for marker in markers:
         if marker in text:
@@ -216,7 +225,11 @@ def check_tts_markers() -> None:
     # Удалённое не должно возвращаться: piper и say-движок остались в прошлом
     # (say — только аварийный фоллбек внутри speak), дедуп рассуждений живёт
     # только в claimReason.
-    for gone in ("speakPiper(", "TTS_ENGINE", "pickVoice(", "reasonSeen", "autoLang", "textLang"):
+    for gone in (
+        "speakPiper(", "TTS_ENGINE", "pickVoice(", "reasonSeen", "autoLang", "textLang",
+        # Спрайт субагента больше не пишется на этапе очереди — только сервером.
+        "writeSubState(",
+    ):
         if gone in text:
             bad(f"tts: вернулся удалённый код «{gone}»")
         else:
@@ -237,7 +250,10 @@ def check_server() -> None:
         return
     ok("server.py: синтаксис")
     text = SERVER.read_text(encoding="utf-8")
-    for marker in ("fx_spec", "emotion", "CHUNK_CHARS", "announce_playback", "setproctitle"):
+    for marker in (
+        "fx_spec", "emotion", "CHUNK_CHARS", "announce_playback", "setproctitle",
+        "SUBSTATE", "hide_sub_state", "owner_hit", "sub_host", "sub_voice",
+    ):
         if marker in text:
             ok(f"server: «{marker}»")
         else:
@@ -247,6 +263,24 @@ def check_server() -> None:
             bad(f"server: вернулся удалённый код «{gone}»")
         else:
             ok(f"server: удалено «{gone}»")
+
+
+def check_send() -> None:
+    """Мост env→JSON: без этих полей сервер не узнает, что фраза субагентская."""
+    if not SEND.exists():
+        bad("нет send.py")
+        return
+    text = SEND.read_text(encoding="utf-8")
+    res = subprocess.run([sys.executable, "-m", "py_compile", str(SEND)], capture_output=True, text=True)
+    if res.returncode != 0:
+        bad("send.py: синтаксис", res.stderr.strip()[:200])
+    else:
+        ok("send.py: синтаксис")
+    for marker in ("X2AI_TTS_SUB", "X2AI_TTS_SUB_HOST", "X2AI_TTS_SUB_VOICE"):
+        if marker in text:
+            ok(f"send.py: «{marker}»")
+        else:
+            bad(f"send.py: нет «{marker}»")
 
 
 def get(path: str) -> dict | None:
@@ -311,6 +345,7 @@ def check_deploy() -> None:
         (PLUGIN, home / ".config/opencode/plugins/x2ai-avatar/gui-experimental.cjs"),
         (TTS, home / ".config/opencode/plugins/x2ai-tts-done.js"),
         (SERVER, home / ".config/opencode/x2ai-teratts/server.py"),
+        (SEND, home / ".config/opencode/x2ai-teratts/send.py"),
     ]
     for src, dst in pairs:
         if not dst.exists():
@@ -350,6 +385,7 @@ def main() -> int:
     check_lines()
     check_tts_markers()
     check_server()
+    check_send()
     check_deploy()
     check_talk_plan()
     check_bridge()

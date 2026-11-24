@@ -44,6 +44,9 @@ ROOT = Path(os.environ.get("TERATTS_DIR", HOME / ".config/opencode/teratts-model
 SOCK = Path(os.environ.get("TERATTS_SOCK", "/tmp/x2ai-teratts.sock"))
 LOG = Path(os.environ.get("TERATTS_LOG", HOME / ".config/opencode/x2ai-teratts.log"))
 STATE = Path(os.environ.get("TERATTS_STATE", HOME / ".config/opencode/x2ai-teratts.state"))
+# Спрайт субагента живёт в отдельном канале: общий STATE основной чат
+# перезаписывает своими рассуждениями каждую секунду.
+SUBSTATE = Path(os.environ.get("TERATTS_SUB_STATE", HOME / ".config/opencode/x2ai-subagent.state"))
 VOICE = os.environ.get("TERATTS_VOICE", "ru_f1")
 _VFILE = HOME / ".config/opencode/teratts-voice.txt"
 try:
@@ -625,8 +628,11 @@ def main() -> int:
                 item.get("sid", ""),
                 item.get("kind", ""),
                 item.get("text", ""),
+                item,
             )
             proc.wait()
+            if item.get("sub"):
+                hide_sub_state(item.get("sid", ""))
             current["proc"] = None
             current["item"] = None
             try:
@@ -642,29 +648,70 @@ def main() -> int:
 
     threading.Thread(target=player_worker, daemon=True).start()
 
+    def write_sub_state(rec: dict) -> None:
+        """Отдельный канал спрайта субагента."""
+        try:
+            SUBSTATE.write_text(json.dumps(rec), encoding="utf-8")
+        except Exception as exc:
+            log(f"sub state write failed: {exc}")
+
+    def hide_sub_state(sid: str = "") -> None:
+        """Погасить канал субагента после конца/стопа его звука."""
+        try:
+            cur = json.loads(SUBSTATE.read_text(encoding="utf-8") or "{}")
+        except Exception:
+            return
+        if not isinstance(cur, dict) or not cur:
+            return
+        if sid and cur.get("sid") != sid and cur.get("host") != sid:
+            return
+        cur.update({"speaking": False, "ms": 0, "at": 0})
+        write_sub_state(cur)
+
+    def owner_hit(item: dict, stop_sid: str) -> bool:
+        """Стоп по sid окна должен глушить и его субагентов."""
+        return (
+            not stop_sid
+            or item.get("sid") == stop_sid
+            or (bool(item.get("sub")) and item.get("sub_host") == stop_sid)
+        )
+
     def announce_playback(
-        audio_s: float, sid: str = "", kind: str = "", text: str = ""
+        audio_s: float, sid: str = "", kind: str = "", text: str = "", item=None
     ) -> None:
         """Сообщить персонажу в окне, что звук пошёл: файл читает GUI-плагин.
 
         sid нужен, чтобы губами двигал только тот чат, чья это озвучка.
+        Для субагента канал пишется ТОЛЬКО здесь — в момент реального старта
+        проигрывания и с настоящей длительностью audio_s. Плагин больше не
+        пишет его на этапе постановки в очередь: оттуда спрайт убегал от звука.
         """
+        sub = item or {}
+        state = {
+            "speaking": True,
+            "ms": int(audio_s * 1000),
+            "at": time.time(),
+            "sid": sid,
+            "kind": kind,
+            "text": text[:4000],
+        }
         try:
-            STATE.write_text(
-                json.dumps(
-                    {
-                        "speaking": True,
-                        "ms": int(audio_s * 1000),
-                        "at": time.time(),
-                        "sid": sid,
-                        "kind": kind,
-                        "text": text[:4000],
-                    }
-                ),
-                encoding="utf-8",
-            )
+            STATE.write_text(json.dumps(state), encoding="utf-8")
         except Exception as exc:
             log(f"state write failed: {exc}")
+        if sub.get("sub"):
+            write_sub_state(
+                {
+                    "speaking": True,
+                    "sid": sid,
+                    "host": sub.get("sub_host", ""),
+                    "voice": sub.get("sub_voice", ""),
+                    "text": text[:4000],
+                    "kind": kind,
+                    "at": state["at"],
+                    "ms": state["ms"],
+                }
+            )
 
     def sweep_wavs(max_age: float = 600.0) -> None:
         """Убрать старые wav, чтобы /tmp не пух."""
@@ -696,8 +743,9 @@ def main() -> int:
                     # Пустой sid — глушим всё; с sid — только этот чат.
                     stop_sid = str(req.get("sid") or "")
                     stopped = 0
+                    stopped_sub = False
                     cur_item = current.get("item") or {}
-                    if not stop_sid or cur_item.get("sid") == stop_sid:
+                    if owner_hit(cur_item, stop_sid):
                         proc = current.get("proc")
                         if proc is not None and proc.poll() is None:
                             try:
@@ -705,15 +753,19 @@ def main() -> int:
                                 stopped += 1
                             except Exception:
                                 pass
+                        if cur_item.get("sub"):
+                            stopped_sub = True
                     kept = []
                     while True:
                         try:
                             it = play_q.get_nowait()
                         except queue.Empty:
                             break
-                        if stop_sid and it.get("sid") != stop_sid:
+                        if stop_sid and not owner_hit(it, stop_sid):
                             kept.append(it)
                             continue
+                        if it.get("sub"):
+                            stopped_sub = True
                         try:
                             it["wav"].unlink()
                         except OSError:
@@ -736,6 +788,8 @@ def main() -> int:
                             STATE.write_text(json.dumps({"speaking": False, "ms": 0, "at": 0, "sid": ""}))
                         except Exception:
                             pass
+                    if stopped_sub:
+                        hide_sub_state(stop_sid)
                     log(f"stop {stopped}")
                     conn.sendall(json.dumps({"ok": True, "stopped": stopped}).encode() + b"\n")
                     continue
@@ -747,6 +801,9 @@ def main() -> int:
                     text = f"<ru>{text}</ru>"
                 sid = str(req.get("sid") or "")
                 voice = req.get("voice") or VOICE
+                sub = bool(req.get("sub"))
+                sub_host = str(req.get("sub_host") or "")
+                sub_voice = str(req.get("sub_voice") or "")
                 scale = float(req.get("duration_scale", 1.0))
                 emotion = str(req.get("emotion") or "").strip() or None
                 if emotion == "up":
@@ -782,6 +839,9 @@ def main() -> int:
                     "sid": sid,
                     "kind": kind,
                     "text": text,
+                    "sub": sub,
+                    "sub_host": sub_host,
+                    "sub_voice": sub_voice,
                 }
                 try:
                     play_q.put_nowait(item)
