@@ -954,15 +954,18 @@ function createView(ctx) {
     subBox.style.transform = "translateY(100%)";
   }
   function showSub(voiceId, ms, text, elapsed, charKey = "", charPriority = false) {
+    // Положение правого блока могло измениться между опросами — уточняем
+    // сразу, чтобы субагент не мигнул под открытой панелью.
+    refreshVisibility();
     const info = subVoiceInfo(voiceId, charKey, charPriority);
     subVoice = info.key;
     subRawVoice = String(voiceId || "");
     placeSub();
     const owner = info.pack;
     subActive = true;
-    // Не зависим от setVisible: если окно не дернуло refreshVisibility,
-    // subBox остался бы display:none и спрайт не виден.
-    subBox.style.display = "block";
+    // Как и основной персонаж: при открытом правом блоке (или вне чата)
+    // субагент не вылезает. refreshVisibility/update держит флаг актуальным.
+    subBox.style.display = avatarVisible ? "block" : "none";
     const total = ms > 0 ? ms : 9000;
     const skipMs = Math.max(0, Math.min(Number(elapsed) || 0, total));
 
@@ -3875,8 +3878,12 @@ function createView(ctx) {
 
   // Персонаж показывается только в реальном чате: на Home и в черновике
   // ctx.sessions.current() === undefined, там его нет.
+  // Состояние нужно и субагенту: при открытом правом блоке он скрывается
+  // вместе с основным персонажем, а не вылезает снизу поверх панели.
+  let avatarVisible = false;
   const setVisible = (on) => {
     const show = on && pluginOn();
+    avatarVisible = show;
     box.style.display = show ? "flex" : "none";
     // Спрайт субагента живёт в root рядом с box и иначе оставался бы на
     // экране при выключении плагина или закрытии чата.

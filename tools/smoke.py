@@ -163,6 +163,8 @@ def check_bundle_markers() -> None:
         "bridge(\"/project-settings\", { projects })", "projectsBridgeReady",
         # Скрытие только по /state, локального таймера нет
         "Локального таймера нет",
+        # Субагент скрывается вместе с основным персонажем при открытом правом блоке
+        "let avatarVisible = false", 'subBox.style.display = avatarVisible ? "block" : "none"',
     ]
     for marker in markers:
         if marker in text:
