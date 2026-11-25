@@ -393,8 +393,14 @@ function writeSpeechForSid(sid, patch) {
   map[key] = { ...rec, ...patch };
   try { fs.writeFileSync(SPEECH_BY_SID, JSON.stringify(map)); } catch (e) {}
 }
+// Все пользовательские настройки озвучки — свойства окна-хоста.
+// Субагент их наследует: читаем и пишем по hostOf(sid), а не по сырому sid.
+function settingsSid(sid) {
+  const raw = String(sid || "");
+  return hostOf(raw) || raw;
+}
 function readSpeech(sid) {
-  const own = speechForSid(sid);
+  const own = speechForSid(settingsSid(sid));
   if (SPEECH_MODES.includes(own.mode)) return own.mode;
   const value = readJsonCached(SPEECH_FILE);
   const mode = value && typeof value.mode === "string" ? value.mode : "";
@@ -431,7 +437,7 @@ function readQuiet() {
 const REASON_MODES = ["off", "brief", "full"];
 const REASON_DEFAULT = { mode: "off", translate: true };
 function readReason(sid) {
-  const own = speechForSid(sid).reason;
+  const own = speechForSid(settingsSid(sid)).reason;
   const r = own && typeof own === "object"
     ? own
     : readJsonCached(SPEECH_FILE)?.reason;
@@ -477,21 +483,27 @@ function limitFor(sid, voice, kind) {
   return MAX_CHARS;
 }
 
-// Mute — не глобальный, а на чат: в одном чате звук выключен, в другом
-// говорит. Новый чат наследует значение предыдущего открытого (last), но
-// дальше живёт своей настройкой.
+// Звук — не глобальный, а на чат: `"on"` / `"off"` / `"active"`
+// (последнее = «вкл, только когда это окно в фокусе ОС»). Старый булевый
+// mute из x2ai-muted.json читается как off/on, совместимость не ломаем.
 const MUTED_FILE = `${process.env.HOME}/.config/opencode/x2ai-muted.json`;
+const AUDIO_MODES = ["on", "off", "active"];
+function normalizeAudioMode(value) {
+  if (value === true || value === "off" || value === "mute") return "off";
+  if (value === "active" || value === "focus") return "active";
+  return "on";
+}
 function readMutedMap() {
   const rec = readJsonCached(MUTED_FILE);
   if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
     // Первый запуск после перехода на per-chat mute: забираем прежний
     // глобальный флаг, иначе выключенный звук «включится» сам.
-    const seed = { last: readJsonCached(SPEECH_FILE)?.muted === true, bySid: {} };
+    const seed = { last: normalizeAudioMode(readJsonCached(SPEECH_FILE)?.muted), bySid: {} };
     saveMutedMap(seed);
     return seed;
   }
   return {
-    last: rec.last === true,
+    last: normalizeAudioMode(rec.last),
     bySid: rec.bySid && typeof rec.bySid === "object" ? rec.bySid : {},
   };
 }
@@ -500,26 +512,85 @@ function saveMutedMap(map) {
     fs.writeFileSync(MUTED_FILE, JSON.stringify(map));
   } catch (e) { log("ERR write: " + (e && e.message)); }
 }
-// Mute — только про свою вкладку: у чата без записи он выключен, чужое
+// Настройка только своей вкладки: у чата без записи звук включён, чужое
 // значение не наследуем (иначе mute из соседней вкладки глушил эту).
-function readMutedFor(sid) {
+function readAudioMode(sid) {
   const map = readMutedMap();
   const key = String(sid || "");
-  if (!key) return Boolean(map.last);
-  return map.bySid[key] === true;
+  return normalizeAudioMode(key ? map.bySid[key] : map.last);
 }
-function writeMutedFor(sid, value) {
+function writeAudioMode(sid, value) {
+  const mode = AUDIO_MODES.includes(value) ? value : "on";
   const map = readMutedMap();
-  const on = Boolean(value);
   const key = String(sid || "");
-  if (key) map.bySid[key] = on;
-  else map.last = on;
+  if (key) map.bySid[key] = mode;
+  else map.last = mode;
   // Старые чаты не плодим бесконечно: держим последние двести.
   const keys = Object.keys(map.bySid);
   if (keys.length > 200) {
     for (const old of keys.slice(0, keys.length - 200)) delete map.bySid[old];
   }
   saveMutedMap(map);
+  return mode;
+}
+function readMutedFor(sid) {
+  return readAudioMode(sid) === "off";
+}
+function writeMutedFor(sid, value) {
+  return writeAudioMode(sid, value === true || value === "off" ? "off" : "on");
+}
+
+// Фокус ОС окна: GUI шлёт его с каждым опросом /state и по focus/blur.
+// Нет записи — не глушим (неизвестное состояние не должно лишать звука).
+const FOCUS_FILE = `${process.env.HOME}/.config/opencode/x2ai-window-focus.json`;
+const FOCUS_TTL = 15000;
+function readFocusMap() {
+  const rec = readJsonCached(FOCUS_FILE);
+  return rec && typeof rec === "object" && !Array.isArray(rec) ? rec : {};
+}
+function windowFocused(sid) {
+  const key = String(sid || "");
+  if (!key) return true;
+  const rec = readFocusMap();
+  if (typeof rec[key] !== "boolean") return true;
+  if (!rec[key]) return false;
+  const at = Number(rec.at && rec.at[key]) || 0;
+  return !at || Date.now() - at < FOCUS_TTL;
+}
+function writeFocusFor(sid, on) {
+  const key = String(sid || "");
+  if (!/^ses_[A-Za-z0-9]+$/.test(key)) return;
+  const rec = readFocusMap();
+  rec.at = rec.at && typeof rec.at === "object" ? rec.at : {};
+  rec[key] = Boolean(on);
+  rec.at[key] = Date.now();
+  const keys = Object.keys(rec).filter((k) => k !== "at");
+  if (keys.length > 200) {
+    for (const old of keys.slice(0, keys.length - 200)) {
+      delete rec[old];
+      delete rec.at[old];
+    }
+  }
+  try { fs.writeFileSync(FOCUS_FILE, JSON.stringify(rec)); } catch (e) {}
+}
+// Субагент наследует настройку окна-хозяина: и режим, и фокус берём по
+// hostOf(sid). Это единая проверка для ответов, рассуждений и /say.
+function audioAllowed(sid) {
+  const host = hostOf(sid) || String(sid || "");
+  const mode = readAudioMode(host);
+  if (mode === "off") return false;
+  if (mode === "active" && !windowFocused(host)) return false;
+  return true;
+}
+
+// Пузырь рисуется только в активном окне. Если звука нет И пузырь невидим,
+// не тратим токены auxiliary-модели на перевод/сжатие и не пишем note.
+// Субагент наследует режим и фокус окна-хозяина через hostOf(sid).
+function bubbleHidden(sid) {
+  const host = hostOf(sid) || String(sid || "");
+  if (windowFocused(host)) return false;
+  const mode = readAudioMode(host);
+  return mode === "off" || mode === "active";
 }
 
 // Вкладка закрыта: окно присылает список открытых чатов. Файла нет, он
@@ -616,19 +687,23 @@ function readSubState() {
   }
 }
 
+function readParentsMap() {
+  const parents = {};
+  // OPEN_FILE/PARENTS_FILE меняются редко, а читаются на каждую реплику —
+  // берём из кэша по mtime, чтобы не дёргать диск без нужды.
+  const reg = readJsonCached(OPEN_FILE);
+  if (reg && reg.parents && typeof reg.parents === "object") Object.assign(parents, reg.parents);
+  const ev = readJsonCached(PARENTS_FILE);
+  if (ev && typeof ev === "object") Object.assign(parents, ev);
+  return parents;
+}
+
+// Корневое окно: откуда субагент был вызван впервые. Настройки и звук берём отсюда.
 function hostOf(sid) {
   const start = String(sid || "");
   if (!start) return start;
   // 1. Явная карта «дочерняя → родитель» (GUI / session.created).
-  const parents = {};
-  try {
-    const reg = JSON.parse(fs.readFileSync(OPEN_FILE, "utf8"));
-    if (reg && reg.parents && typeof reg.parents === "object") Object.assign(parents, reg.parents);
-  } catch (e) {}
-  try {
-    const ev = JSON.parse(fs.readFileSync(PARENTS_FILE, "utf8"));
-    if (ev && typeof ev === "object") Object.assign(parents, ev);
-  } catch (e) {}
+  const parents = readParentsMap();
   if (parents[start]) {
     let cur = start;
     const seen = new Set([cur]);
@@ -643,10 +718,8 @@ function hostOf(sid) {
   // 2. Субагент виден как сессия, которой НЕТ среди вкладок окна (/open).
   // tab-сессии пользователя там есть, дочерние task-сессии — нет.
   let ids = [];
-  try {
-    const reg = JSON.parse(fs.readFileSync(OPEN_FILE, "utf8"));
-    if (reg && Array.isArray(reg.ids)) ids = reg.ids;
-  } catch (e) {}
+  const reg = readJsonCached(OPEN_FILE);
+  if (reg && Array.isArray(reg.ids)) ids = reg.ids;
   if (ids.length && !ids.includes(start)) {
     const wins = activeWindows();
     const keys = Object.keys(wins).filter((k) => k !== start);
@@ -654,6 +727,161 @@ function hostOf(sid) {
     if (keys.length > 1) return keys.sort((a, b) => wins[b] - wins[a])[0];
   }
   return start;
+}
+
+// Непосредственный родитель чата. Нужен только для показа спрайта: вложенный
+// субагент должен вылазить в чате своего родителя, а не в корневом окне.
+function immediateHostOf(sid) {
+  const start = String(sid || "");
+  if (!start) return "";
+  const up = String(readParentsMap()[start] || "");
+  return up && up !== start ? up : "";
+}
+
+// Минимальная мета-карта сессий: плагин перезагружается на каждом шаге, поэтому
+// agent/dir субагента живут в файле, а не в памяти. session.created/updated
+// несут agent и location.directory — по ним решаем, к какому проекту привязан
+// вызванный агент (и какой пак спрайтов ему положен).
+const SESSION_META_FILE = `${process.env.HOME}/.config/opencode/x2ai-session-meta.json`;
+// Явная привязка агента к проекту: {"x2ai-image-gen": "/Users/.../ГРАФИКА"}.
+// Пустая/отсутствующая запись = агент «по умолчанию» (проект самого чата).
+const AGENT_PROJECTS_FILE = `${process.env.HOME}/.config/opencode/x2ai-agent-projects.json`;
+// Настройки проектов из окна (пак + включённые персонажи) присылаются в
+// POST /project-settings. Без них проектный пак выбрать нечем.
+const PROJECT_PACKS_FILE = `${process.env.HOME}/.config/opencode/x2ai-project-packs.json`;
+// Устойчивая привязка suбагента к персонажу: пока сессия жива, спрайт не меняется.
+const SUB_CHARS_FILE = `${process.env.HOME}/.config/opencode/x2ai-subagent-chars.json`;
+const CHARS_AGG_FILE = `${process.env.HOME}/.config/opencode/plugins/x2ai-avatar/packs/characters.json`;
+// Выбор персонажа стабилен для сессии; кэш в памяти убирает чтение/parse
+// SUB_CHARS_FILE на каждую реплику длинного ответа. Ключ включает проект,
+// пак и список доступных персонажей, поэтому смена настроек его сбросит.
+const subCharCache = new Map();
+
+function learnSessionMeta(cid, info) {
+  const s = String(cid || "");
+  if (!/^ses_[A-Za-z0-9]+$/.test(s)) return;
+  const cur = readJsonCached(SESSION_META_FILE);
+  let map = cur && typeof cur === "object" ? cur : {};
+  const rec = {
+    agent: String((info && (info.agent || info.agentID || info.agentName)) || ""),
+    dir: String(
+      (info && info.location && info.location.directory) ||
+        (info && info.directory) ||
+        (info && info.cwd) ||
+        ""
+    ),
+    parentID: String((info && (info.parentID || info.parent_id)) || ""),
+    projectID: String((info && info.projectID) || ""),
+  };
+  if (map[s] && JSON.stringify(map[s]) === JSON.stringify(rec)) return;
+  map[s] = rec;
+  const keys = Object.keys(map);
+  if (keys.length > 1000) {
+    for (const k of keys.slice(0, keys.length - 1000)) delete map[k];
+  }
+  try {
+    fs.writeFileSync(SESSION_META_FILE, JSON.stringify(map));
+  } catch (e) {}
+}
+
+// Значение привязки: абсолютный путь, ~/путь, имя каталога в ~/Documents или
+// объект {dir, pack}. Возвращаем каталог проекта и явный пак (если задан).
+function resolveProjectSpec(spec) {
+  const raw = String((spec && typeof spec === "object" ? spec.dir : spec) || "").trim();
+  const pack = spec && typeof spec === "object" ? String(spec.pack || "") : "";
+  if (!raw) return { dir: "", pack };
+  if (raw.startsWith("~")) {
+    return { dir: path.resolve(os.homedir(), raw.slice(1).replace(/^[/\\]/, "")), pack };
+  }
+  if (path.isAbsolute(raw)) return { dir: raw, pack };
+  const docs = path.join(os.homedir(), "Documents");
+  const direct = path.join(docs, raw);
+  if (fs.existsSync(direct)) return { dir: direct, pack };
+  try {
+    for (const name of fs.readdirSync(docs)) {
+      if (name.toLowerCase() === raw.toLowerCase()) {
+        const hit = path.join(docs, name);
+        if (fs.statSync(hit).isDirectory()) return { dir: hit, pack };
+      }
+    }
+  } catch (e) {}
+  return { dir: "", pack };
+}
+
+// Проект suбагента: сначала явная привязка его agent, потом каталог сессии,
+// потом каталог родителя. Для /img это даёт ГРАФИКА без хардкода в команде.
+function subProjectFor(sid, ihost) {
+  const meta = readJsonCached(SESSION_META_FILE) || {};
+  const own = meta[String(sid || "")] || {};
+  const up = meta[String(ihost || "")] || {};
+  const bindings = readJsonCached(AGENT_PROJECTS_FILE) || {};
+  const agent = String(own.agent || "");
+  let bound = { dir: "", pack: "" };
+  if (agent && Object.prototype.hasOwnProperty.call(bindings, agent)) {
+    bound = resolveProjectSpec(bindings[agent]);
+  }
+  const dir = bound.dir || String(own.dir || up.dir || "");
+  return { dir, pack: bound.pack, agent };
+}
+
+function hashString(s) {
+  let h = 2166136261;
+  for (let i = 0; i < String(s).length; i++) {
+    h ^= String(s).charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+// Персонаж suбагента из пака его проекта. Приоритет=true означает, что ключ
+// найден именно по проекту и окно должно искать его РАНЬШЕ голоса: иначе
+// x2ai_narik перебил бы персонажа пака. Если привязки/пака нет — отдаём ключ
+// хоста как запасной спрайт для fx-голосов, без приоритета.
+function subCharFor(sid, ihost) {
+  let fallback = { char: "", priority: false };
+  try {
+    fallback = { char: String(readTemper(ihost).key || ""), priority: false };
+    const proj = subProjectFor(sid, ihost);
+    if (!proj.dir) return fallback;
+    const settings = readJsonCached(PROJECT_PACKS_FILE) || {};
+    const entry = settings[proj.dir] || {};
+    const pack = String(proj.pack || entry.pack || "");
+    if (!pack) return fallback;
+    const agg = readJsonCached(CHARS_AGG_FILE) || {};
+    const chars = agg.characters || {};
+    let pool = Object.keys(chars).filter((k) => chars[k] && chars[k].pack === pack);
+    const enabled = entry.enabled && entry.enabled[pack];
+    if (Array.isArray(enabled) && enabled.length) {
+      const filtered = pool.filter(
+        (k) => enabled.includes(k) || enabled.includes(k.replace(/^px_/, ""))
+      );
+      if (filtered.length) pool = filtered;
+    }
+    if (!pool.length) return fallback;
+    const key = String(sid || "");
+    const ck = `${key}|${proj.dir}|${pack}|${pool.join(",")}`;
+    const hit = subCharCache.get(ck);
+    if (hit && Date.now() - hit.at < 30000) return hit.value;
+    let map = {};
+    try {
+      const cur = JSON.parse(fs.readFileSync(SUB_CHARS_FILE, "utf8"));
+      if (cur && typeof cur === "object") map = cur;
+    } catch (e) {}
+    let value;
+    if (map[key] && pool.includes(map[key])) {
+      value = { char: map[key], priority: true };
+    } else {
+      const chosen = pool[hashString(`${key}|${proj.dir}|${pack}`) % pool.length];
+      map[key] = chosen;
+      fs.writeFileSync(SUB_CHARS_FILE, JSON.stringify(map));
+      value = { char: chosen, priority: true };
+    }
+    subCharCache.set(ck, { at: Date.now(), value });
+    if (subCharCache.size > 200) subCharCache.clear();
+    return value;
+  } catch (e) {
+    return fallback;
+  }
 }
 
 function inQuietHours() {
@@ -771,16 +999,192 @@ function markRulesSeen(sid) {
   } catch (e) { log("ERR write: " + (e && e.message)); }
 }
 
-// Обращение к пользователю: имя (может быть пустым) и род (m | f | "" — не указан).
+// Обращение к пользователю: имя (может быть пустым), род и дата рождения.
+// adult — ручной выключатель контента 18+: он действует только для взрослых.
 const USER_FILE = `${process.env.HOME}/.config/opencode/x2ai-user.json`;
 function readUser() {
   try {
     const raw = JSON.parse(fs.readFileSync(USER_FILE, "utf8"));
     const name = typeof raw?.name === "string" ? raw.name.trim().slice(0, 40) : "";
     const gender = raw?.gender === "m" || raw?.gender === "f" ? raw.gender : "";
-    return { name, gender };
+    const birth = normalizeBirth(raw?.birth);
+    const age = ageFromBirth(birth);
+    const adult = raw?.adult === true && age !== null && age >= 18;
+    return { name, gender, birth, adult };
   } catch (e) {
-    return { name: "", gender: "" };
+    return { name: "", gender: "", birth: "", adult: false };
+  }
+}
+
+// Возраст считаем из даты рождения (ISO YYYY-MM-DD), чтобы ограничения
+// снимались сами в день совершеннолетия. Будущие и бракованные даты не берём.
+function normalizeBirth(value) {
+  const s = typeof value === "string" ? value.trim().slice(0, 10) : "";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return "";
+  const [y, m, d] = s.split("-").map(Number);
+  if (y < 1900) return "";
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return "";
+  const now = new Date();
+  if (dt.getTime() > Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) return "";
+  return s;
+}
+// Ключи дедупа должны использовать ту же локальную дату, что и isBirthdayToday:
+// иначе в часовом поясе восточнее UTC поздравление могло повториться после 03:00.
+function localDate(d = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function ageParts(birth, now = new Date()) {
+  const b = normalizeBirth(birth);
+  if (!b) return null;
+  const [y, m, d] = b.split("-").map(Number);
+  let age = now.getFullYear() - y;
+  const mm = now.getMonth() + 1;
+  const dd = now.getDate();
+  if (mm < m || (mm === m && dd < d)) age--;
+  return { age: age >= 0 && age <= 150 ? age : null, birthday: mm === m && dd === d };
+}
+function ageFromBirth(birth, now = new Date()) {
+  const parts = ageParts(birth, now);
+  return parts ? parts.age : null;
+}
+function isBirthdayToday(birth, now = new Date()) {
+  const parts = ageParts(birth, now);
+  return !!(parts && parts.birthday && parts.age !== null && parts.age > 0);
+}
+// «18+» — ручной выключатель только для взрослых. Несовершеннолетним он
+// недоступен и на сервере: кнопку в GUI не показываем, а здесь флаг всё равно
+// принудительно сбрасываем. Возраст неизвестен — флаг тоже не действует.
+function adultEnabled(user = readUser()) {
+  const age = ageFromBirth(user.birth);
+  return age !== null && age >= 18 && !!user.adult;
+}
+// Возраст, который передаём в санитизатор: взрослый с выключенным «18+»
+// приравнивается к несовершеннолетнему, с включённым — остаётся взрослым.
+function sanitizeAge(user = readUser()) {
+  const age = ageFromBirth(user.birth);
+  if (age === null || age < 18) return age;
+  return adultEnabled(user) ? age : 17;
+}
+
+// Ограничения для несовершеннолетнего применяем к любому тексту персонажа —
+// встроенному, из пака или введённому вручную. Паки не трогаем.
+const MILD_PROFANITY =
+  "Вместо мата и грубых ругательств используй мягкие заменители: «блин», «пипец», «капец», «ё-моё», «чёрт возьми».";
+const ADULT_MASK =
+  "Контент 18+ и откровенные темы запрещены: замыливай запрещённое и показывай «квадратиками».";
+const PROFANITY_RE =
+  /(?<![\p{L}])(?:мат|матом|матерится|матершинниц|ругательств[\p{L}]*|сквернослов[\p{L}]*|нецензурн[\p{L}]*|даёт согласие на это)(?![\p{L}])/iu;
+// Сам мат в готовых репликах (клики, смена персонажа) тоже надо глушить.
+// Без границ слов и без списка приставок регекс ловил бы «хлебать» и «внимательно».
+const MAT_WORD_RE =
+  /(?<![\p{L}])(?:(?:на|за|вы|от|отъ|у|уё|по|до|при|с|съ|об|подъ|пере)?(?:хуй|хуя|хуе|хуё|хуев|пизд|еба|ёба|ебис|ебись|бля|бляд|сук|мудак|долбо[её]б)[а-яё]*)(?![\p{L}])/giu;
+const MILD_WORDS = ["блин", "пипец", "капец", "ё-моё"];
+const ADULT_RE = /(?:18\+|порно|nsfw|adult\s+content|секс)/i;
+function censorProfanity(text, age) {
+  if (age === null || age === undefined || age >= 18) return String(text || "");
+  let n = 0;
+  return String(text || "").replace(MAT_WORD_RE, () => MILD_WORDS[n++ % MILD_WORDS.length]);
+}
+function sanitizeForAge(text, age, withRules = true) {
+  const src = String(text || "");
+  if (age === null || age === undefined || age >= 18) return src;
+  const censored = censorProfanity(src, age);
+  const hadProfanity = PROFANITY_RE.test(src) || censored !== src;
+  const hadAdult = ADULT_RE.test(src);
+  // Ничего не меняем в уже чистой реплике: не теряем пунктуацию при split/join.
+  if (!hadProfanity && !hadAdult) return src;
+  // Разрешение мата часто сидит в отдельной части после «;» или тире —
+  // вырезаем её целиком, чтобы не покалечить остальную манеру персонажа.
+  const clean = censored
+    .replace(/;\s*[^;]*(?:(?<![\p{L}])мат(?![\p{L}])|матерится|матершинниц|ругательств[\p{L}]*|нецензурн[\p{L}]*)[^;]*(?:;|$)/giu, " ")
+    .replace(/—\s*[^—;]*(?:(?<![\p{L}])мат(?![\p{L}])|матерится|матершинниц|ругательств[\p{L}]*|нецензурн[\p{L}]*)[^—;]*(?:—|;|$)/giu, " ");
+  const parts = clean
+    .split(/(?:[.!?]\s+|\n+)/)
+    .map((part) => part.replace(/^[\s,;:]+|[\s,;:]+$/g, "").trim())
+    .filter(Boolean)
+    .filter((part) => !PROFANITY_RE.test(part) && !ADULT_RE.test(part));
+  let out = parts.join(" ").replace(/\s+/g, " ").trim();
+  // В реплике по клику не дописываем правило про мат — только заменяем слова.
+  if (withRules) {
+    const addRule = (rule) => {
+      if (!out) out = rule;
+      else out = /[.!?]$/.test(out) ? `${out} ${rule}` : `${out}. ${rule}`;
+    };
+    if (hadProfanity) addRule(MILD_PROFANITY);
+    if (hadAdult) addRule(ADULT_MASK);
+  }
+  return out;
+}
+function sanitizeTempers(map, age) {
+  if (age === null || age === undefined || age >= 18) return map;
+  const out = {};
+  for (const [key, text] of Object.entries(map || {})) out[key] = sanitizeForAge(text, age);
+  return out;
+}
+
+// Поздравление в день рождения: одна запись на чат и дату, чтобы не повторяться
+// после перезагрузки плагина.
+const BIRTHDAY_CLAIMS = `${process.env.HOME}/.config/opencode/x2ai-birthday-claims.json`;
+function birthdayClaim(key) {
+  const rec = readJsonCached(BIRTHDAY_CLAIMS) || {};
+  const now = Date.now();
+  const fresh = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (Number(v) > now - 3 * 86400000) fresh[k] = v;
+  }
+  if (fresh[key]) return false;
+  fresh[key] = now;
+  try {
+    fs.writeFileSync(BIRTHDAY_CLAIMS, JSON.stringify(fresh));
+  } catch (e) {
+    log("ERR write: " + (e && e.message));
+  }
+  return true;
+}
+async function maybeBirthday(sid, user, charName, temperText, voice) {
+  if (!sid || !user || !user.birth || !isBirthdayToday(user.birth)) return;
+  if (!genText || !sumModel()) return;
+  const day = localDate();
+  if (!birthdayClaim(`${sid}:birth:${day}`)) return;
+  const age = ageFromBirth(user.birth);
+  const prompt = [
+    "Напиши короткое поздравление с днём рождения от лица персонажа: 1–2 предложения по-русски, для озвучки вслух.",
+    `Персонаж: ${charName || "ассистент"}.`,
+    temperText ? `Манера персонажа: ${temperText}` : "",
+    user.name ? `Пользователя зовут ${user.name}.` : "",
+    age !== null ? `Сегодня пользователю исполняется ${age} лет.` : "Сегодня у пользователя день рождения.",
+    "Учитывай возраст: несовершеннолетнему — мягко и без мата, взрослому — в манере персонажа.",
+    "Без кода, команд, ссылок, markdown и списков.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  try {
+    const out = await Promise.race([
+      genText({ model: sumModel(), prompt }),
+      new Promise((r) => setTimeout(() => r(null), LLM_TIMEOUT)),
+    ]);
+    let text = String(out?.text || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!text) {
+      log("BIRTHDAY: empty");
+      return;
+    }
+    if (cyrRatio(text) < 0.5) {
+      log("BIRTHDAY: not ru");
+      return;
+    }
+    text = sanitizeForAge(text, sanitizeAge(user));
+    noteSilent(text, sid, "birthday");
+    if (enabled() && tabOpen(hostOf(sid)) && audioAllowed(sid) && !inQuietHours()) {
+      speak(text, sid, voice || effectiveVoice(sid), MAX_CHARS, "up", "birthday");
+    }
+    log("BIRTHDAY:", sid, age === null ? "-" : age, text.slice(0, 80));
+  } catch (e) {
+    log("BIRTHDAY_ERR", e?.message);
   }
 }
 
@@ -1217,9 +1621,10 @@ function temperRule(sid, lang) {
   if (!t || !t.on) return "";
   const key = String(t.key || "").replace(/^px_/, "");
   const rec = charsEntry(t.key || key);
-  const text = String(
-    t.text || TEMPER_TEXT[t.key] || TEMPER_TEXT[key] || (rec && rec.temper) || ""
-  ).trim();
+  const text = sanitizeForAge(
+    String(t.text || TEMPER_TEXT[t.key] || TEMPER_TEXT[key] || (rec && rec.temper) || "").trim(),
+    sanitizeAge(readUser())
+  );
   if (!text) return "";
   return lang === "en"
     ? `Keep the character's speech style: ${text}. The manner is yours, but facts, code and commands must stay exactly true. ${OFFTOPIC_RULE.en} Answer strictly in English, with no words from other languages.`
@@ -1482,6 +1887,10 @@ function claimReason(key) {
 
 // Озвучка рассуждений: вызывается после паузы в потоке, чтобы не перечитывать куски.
 const reasonTimers = new Map();
+// Потоковые куски: session.reasoning.delta приходит у субагентов, у которых
+// session.reasoning.ended не всегда бывает. Копим текст и читаем по паузе;
+// итоговый ended перезаписывает таймер, а дедуп по хешу не даст прочитать дважды.
+const reasonDeltas = new Map();
 
 async function speakReason(rsid, rtext) {
   // Все настройки — от окна-хозяина: субагент наследует их, а соседние
@@ -1498,6 +1907,12 @@ async function speakReason(rsid, rtext) {
   // Субагент наследует «открытость» и настройки окна-родителя.
   if (!tabOpen(rhost)) {
     log("SKIP: reason tab closed", rsid || "");
+    return;
+  }
+  // Окно неактивно, а звук в нём выключен: пузырь всё равно не покажем.
+  // Не дёргаем перевод и не помечаем рассуждение как произнесённое.
+  if (bubbleHidden(rhost)) {
+    log("SKIP: reason bubble hidden", rsid || "");
     return;
   }
   const norm = String(rtext).replace(/\s+/g, " ").trim().slice(0, 400);
@@ -1551,7 +1966,7 @@ async function speakReason(rsid, rtext) {
   }
   // Звук выключен в окне-хозяине — субагент молчит полностью: без звука,
   // без пузыря и без вылезающего спрайта (ТЗ: «полностью молчит»).
-  if (readMutedFor(rhost) || inQuietHours()) {
+  if (!audioAllowed(rhost) || inQuietHours()) {
     if (rhost === rsid) noteSilent(out, rsid, "reason");
     log("SKIP: reason muted, bubble only");
     return;
@@ -1599,12 +2014,29 @@ function speakTera(text, sid, forced, emotion, kind, styleOverride) {
     const shost = hostOf(sid);
     if (shost && shost !== sid) {
       env.X2AI_TTS_SUB = "1";
-      env.X2AI_TTS_SUB_HOST = shost;
+      // Спрайт показываем в чате непосредственного родителя; для обычного
+      // субагента он совпадает с корневым окном. Звук/настройки — от корня.
+      const ihost = immediateHostOf(sid) || shost;
+      env.X2AI_TTS_SUB_HOST = ihost;
       env.X2AI_TTS_SUB_VOICE = String(voice || effectiveVoice(sid)).replace(/^px_/, "");
+      // Голос fx_cat — это пресет движка, а не ключ спрайта: в PACK_INDEX его
+      // нет, и окно рисовало бы прозрачный кадр. Дополнительно несём ключ
+      // персонажа окна-хоста — по нему спрайт находится однозначно.
+      const subChar = subCharFor(sid, ihost);
+      env.X2AI_TTS_SUB_CHAR = subChar.char;
+      env.X2AI_TTS_SUB_CHAR_PRIORITY = subChar.priority ? "1" : "0";
+      // Режим звука и фокус окна-хоста едут вместе с субагентом: сервер
+      // проверит их ещё раз перед проигрыванием, если фокус ушёл в другое окно.
+      env.X2AI_TTS_AUDIO_MODE = readAudioMode(shost);
+      env.X2AI_TTS_FOCUSED = windowFocused(shost) ? "1" : "0";
     } else {
       delete env.X2AI_TTS_SUB;
       delete env.X2AI_TTS_SUB_HOST;
       delete env.X2AI_TTS_SUB_VOICE;
+      delete env.X2AI_TTS_SUB_CHAR;
+      delete env.X2AI_TTS_SUB_CHAR_PRIORITY;
+      delete env.X2AI_TTS_AUDIO_MODE;
+      delete env.X2AI_TTS_FOCUSED;
     }
     // Общего ползунка темпа больше нет: у каждого персонажа свой (окраска
     // или «Настроить»), а без него — ровно 1.0.
@@ -1689,6 +2121,34 @@ const NOTE_TTL = 10 * 60 * 1000;function readNote(sid) {
   if (want && String(rec.sid || "") !== want) return null;
   return rec;
 }
+// Последняя фраза для кнопки «повтор» в окне. Лежит в файле, потому что
+// плагин перезагружается на каждом шаге — в памяти запись не выживет.
+// Никакого LLM: повтор берёт уже готовый текст и просто показывает/озвучивает.
+const LAST_FILE = `${process.env.HOME}/.config/opencode/x2ai-last-message.json`;
+const LAST_TTL = 24 * 60 * 60 * 1000;
+function writeLast(text, sid, voice, kind) {
+  const clean = stripCode(String(text || "")).replace(/\s+/g, " ").trim();
+  if (!clean) return;
+  const rec = {
+    text: clean.slice(0, 600),
+    // Фраза субагента должна быть видна кнопке повтора в окне-хосте.
+    sid: hostOf(sid) || sid || "",
+    voice: voice || "",
+    kind: kind || "",
+    at: Date.now(),
+  };
+  try {
+    fs.writeFileSync(LAST_FILE, JSON.stringify(rec));
+  } catch (e) { log("ERR write: " + (e && e.message)); }
+}
+function readLast(sid) {
+  const rec = readJsonCached(LAST_FILE) || {};
+  if (typeof rec.text !== "string" || !rec.text) return null;
+  if (Date.now() - Number(rec.at || 0) >= LAST_TTL) return null;
+  const want = String(sid || "");
+  if (want && String(rec.sid || "") !== want) return null;
+  return rec;
+}
 // Реакция окна по событию моста: компактизация контекста живёт в событиях
 // сервера, а окно надёжнее узнаёт о ней опросом /state. Метка адресная —
 // чужой чат её не увидит — и живёт недолго, чтобы не проиграться после Cmd+R.
@@ -1715,6 +2175,7 @@ function noteSilent(text, sid, kind) {  const clean = stripCode(String(text || "
   const rec = { text: clean.slice(0, 600), sid: sid || "", kind: kind || "", at: Date.now() };
   try {
     fs.writeFileSync(NOTE_FILE, JSON.stringify(rec));
+    writeLast(clean, sid, "", kind);
   } catch (e) { log("ERR write: " + (e && e.message)); }
 }
 
@@ -1748,6 +2209,9 @@ function speak(text, sid, voice, maxChars = MAX_CHARS, emotion = null, kind = nu
     log("SKIP: not english", langRatio(toSay, "en").toFixed(2), toSay.slice(0, 60));
     return;
   }
+  // Запоминаем уже готовую фразу: кнопка «повтор» не вызывает основного
+  // агента и не тратит токены, она только проигрывает этот текст ещё раз.
+  writeLast(toSay, sid, voice, kind);
   log("SPEAK:", toSay.slice(0, 100));
   // Субагент: плагин НЕ пишет sub-state сам. Признак уходит в TTS-сервер,
   // который отметит спрайт только когда звук реально начнёт проигрываться
@@ -1934,7 +2398,11 @@ function startBridge(ctx) {
     }
     if (req.method === "GET" && route === "/state") {
       // Окно, которое смотрит этот чат, и есть хозяин субагентов.
-      noteActiveWindow(query.get("sid") || "");
+      const qsid = query.get("sid") || "";
+      noteActiveWindow(qsid);
+      // GUI шлёт фокус с каждым опросом: режим «только в активном окне»
+      // должен перезапускаться и при переключении вкладок без кликов.
+      if (query.has("focus")) writeFocusFor(qsid, query.get("focus") === "1");
       const state = readJson(stateFile) || {};
       const total = Number(state.ms) || 0;
       const at = Number(state.at) || 0;
@@ -1957,6 +2425,8 @@ function startBridge(ctx) {
             sid: s.sid,
             host: s.host,
             voice: s.voice || effectiveVoice(s.sid),
+            char: s.char || "",
+            charPriority: Boolean(s.char_priority),
             text: s.text || "",
             kind: s.kind || "",
             ms: s.ms,
@@ -1969,14 +2439,22 @@ function startBridge(ctx) {
         modelDisabled: !sumModel(),
         // Пока фраза свежая: текст для пузыря, когда звук выключен.
         note: readNote(query.get("sid") || ""),
-        // Mute — на конкретный чат: окно передаёт свой sid в запросе.
-        muted: readMutedFor(query.get("sid") || ""),
+        // Три режима звука + фокус окна — на конкретный чат, субагент читает
+        // их по hostOf(sid). `muted` оставляем для старых клиентов.
+        muted: readMutedFor(qsid),
+        audioMode: readAudioMode(qsid),
+        focused: windowFocused(qsid),
         // Демо реакций: число меняется по POST /demo, окно играет все сценки.
         demo: Number((readJson(DEMO_FILE) || {}).n) || 0,
         // Компактизация контекста: метка реакции для этого чата.
         react: readReact(query.get("sid") || ""),
         // Получал ли этот чат правила общения — видно в панели «Дополнительно».
         rules: rulesSeen(query.get("sid") || ""),
+        // Выключатель 18+ (только для взрослых) и наличие фразы для «повтора».
+        adult: adultEnabled(readUser()),
+        birth: readUser().birth,
+        age: ageFromBirth(readUser().birth),
+        hasLast: !!readLast(query.get("sid") || ""),
       });
       return;
     }
@@ -2000,7 +2478,7 @@ function startBridge(ctx) {
         engine: fs.existsSync(TERATTS),
         // Готовые описания характеров: окно показывает их плейсхолдером
         // в поле «свой характер».
-        tempers: TEMPER_TEXT,
+        tempers: sanitizeTempers(TEMPER_TEXT, sanitizeAge(readUser())),
       });
       return;
     }
@@ -2062,7 +2540,7 @@ function startBridge(ctx) {
       return;
     }
     if (req.method === "GET" && route === "/speech") {
-      const sid = query.get("sid") || "";
+      const sid = settingsSid(query.get("sid") || "");
       send(res, 200, {
         // Все три настройки звука читаются для ЭТОГО окна.
         mode: readSpeech(sid),
@@ -2074,6 +2552,8 @@ function startBridge(ctx) {
         lang: readLang(),
         langs: LANGS,
         muted: readMutedFor(sid),
+        audioMode: readAudioMode(sid),
+        focused: windowFocused(sid),
       });
       return;
     }
@@ -2491,22 +2971,61 @@ function startBridge(ctx) {
       }
       if (req.method === "POST" && route === "/user") {
         const next = readUser();
+        const prevAdult = !!next.adult;
         if (typeof payload.name === "string") {
           next.name = payload.name.replace(/[<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 40);
         }
         if (payload.gender === "m" || payload.gender === "f" || payload.gender === "") {
           next.gender = payload.gender;
         }
+        if (typeof payload.birth === "string") next.birth = normalizeBirth(payload.birth);
+        // «18+» — только для взрослых. На сервере всё равно проверяем возраст:
+        // скрытая кнопка не единственная защита, флаг от несовершеннолетнего
+        // игнорируется и при прямом запросе к мосту.
+        if (typeof payload.adult === "boolean") {
+          const age = ageFromBirth(next.birth);
+          next.adult = age !== null && age >= 18 ? payload.adult : false;
+        } else if (ageFromBirth(next.birth) !== null && ageFromBirth(next.birth) < 18) {
+          next.adult = false;
+        }
         try {
           fs.writeFileSync(USER_FILE, JSON.stringify(next, null, 2));
+          // Правила общения подмешиваются один раз на чат: при смене режима
+          // 18+ их надо пересобрать, иначе характер останется старым.
+          if (prevAdult !== !!next.adult) fs.writeFileSync(RULES_SEEN_FILE, "[]");
         } catch (e) {
           log("USER_WRITE_ERR", e?.message);
         }
         send(res, 200, { ok: true, user: readUser() });
         return;
       }
+      if (req.method === "POST" && route === "/project-settings") {
+        const input = payload && typeof payload.projects === "object" && payload.projects
+          ? payload.projects
+          : {};
+        const clean = {};
+        for (const [dir, entry] of Object.entries(input)) {
+          if (typeof dir !== "string" || !dir) continue;
+          const e = entry && typeof entry === "object" ? entry : {};
+          const rec = { pack: String(e.pack || ""), enabled: {} };
+          if (e.enabled && typeof e.enabled === "object") {
+            for (const [pack, list] of Object.entries(e.enabled)) {
+              if (Array.isArray(list)) rec.enabled[pack] = list.map((x) => String(x)).slice(0, 200);
+            }
+          }
+          clean[dir] = rec;
+        }
+        try {
+          fs.writeFileSync(PROJECT_PACKS_FILE, JSON.stringify(clean));
+        } catch (e) {
+          log("PROJECT_PACKS_WRITE_ERR", e?.message);
+        }
+        jsonCache.delete(PROJECT_PACKS_FILE);
+        send(res, 200, { ok: true });
+        return;
+      }
       if (req.method === "POST" && route === "/speech") {
-        const sid = String(payload.sid || "");
+        const sid = settingsSid(payload.sid || "");
         const next = {
           mode: readSpeech(sid),
           speed: readSpeed(),
@@ -2515,6 +3034,8 @@ function startBridge(ctx) {
           keepAlive: readKeepAlive(),
             lang: readLang(),
           muted: readMutedFor(sid),
+          audioMode: readAudioMode(sid),
+          focused: windowFocused(sid),
         };
         // mode/reason/muted пишем ТОЛЬКО этому окну. Без sid (старые
         // клиенты) — в общий файл как дефолт.
@@ -2526,10 +3047,18 @@ function startBridge(ctx) {
         }
         if (payload.keepAlive !== undefined) next.keepAlive = Boolean(payload.keepAlive);
         if (LANGS.includes(payload.lang)) next.lang = payload.lang;
-        if (payload.muted !== undefined) {
-          // Пишем только за этот чат: соседние вкладки не глушим.
-          writeMutedFor(payload.sid, payload.muted);
-          next.muted = Boolean(payload.muted);
+        if (AUDIO_MODES.includes(payload.audioMode)) {
+          // Новый клиент: on / off / active — только для этого окна.
+          next.audioMode = writeAudioMode(sid, payload.audioMode);
+          next.muted = next.audioMode === "off";
+        } else if (payload.muted !== undefined) {
+          // Старый клиент: булевый mute = on/off, соседние вкладки не глушим.
+          next.audioMode = writeMutedFor(sid, payload.muted);
+          next.muted = next.audioMode === "off";
+        }
+        if (payload.focus !== undefined) {
+          writeFocusFor(sid, payload.focus);
+          next.focused = windowFocused(sid);
         }
         if (payload.reason && typeof payload.reason === "object") {
           const cur = next.reason || readReason(sid);
@@ -2594,7 +3123,15 @@ function startBridge(ctx) {
           send(res, 200, { ok: false, reason: "off" });
           return;
         }
-        const text = typeof payload.text === "string" ? payload.text.trim().slice(0, 400) : "";
+        const raw = typeof payload.text === "string" ? payload.text.trim().slice(0, 400) : "";
+        if (!raw) {
+          send(res, 200, { ok: false, reason: "empty" });
+          return;
+        }
+        // Клики по персонажу и смена персонажа/пака тоже приходят сюда через
+        // /say — цензурируем их по возрасту, как и промпты в контекст-хуке.
+        let text = sanitizeForAge(raw, sanitizeAge(readUser()), false);
+        if (text !== raw) log("SAY: sanitized", String(payload.sid || ""), raw.slice(0, 60), "->", text.slice(0, 60));
         if (!text) {
           send(res, 200, { ok: false, reason: "empty" });
           return;
@@ -2607,7 +3144,7 @@ function startBridge(ctx) {
           return;
         }
         if (token) sayTokens.set(ssid, Math.max(token, sayTokens.get(ssid) || 0));
-        if (readSpeech(hostOf(ssid)) === "silent" || inQuietHours()) {
+        if (readSpeech(hostOf(ssid)) === "silent" || !audioAllowed(ssid) || inQuietHours()) {
           send(res, 200, { ok: false, reason: "muted" });
           return;
         }
@@ -2629,6 +3166,42 @@ function startBridge(ctx) {
         log("SAY:", ssid, voice || "(default)");
         speak(text, ssid, voice, MAX_CHARS, emo, kind);
         send(res, 200, { ok: true });
+        return;
+      }
+      if (req.method === "POST" && route === "/repeat") {
+        // Повтор последней фразы без основного агента: текст уже готов.
+        if (!enabled()) {
+          send(res, 200, { ok: false, reason: "off" });
+          return;
+        }
+        const rsid = String(payload.sid || "");
+        const rec = readLast(rsid);
+        if (!rec) {
+          send(res, 200, { ok: false, reason: "empty" });
+          return;
+        }
+        let text = sanitizeForAge(rec.text, sanitizeAge(readUser()), false);
+        if (!text) {
+          send(res, 200, { ok: false, reason: "empty" });
+          return;
+        }
+        const rkind = rec.kind || "repeat";
+        // Пузырь показываем всегда: фраза «была», даже если звук выключен.
+        noteSilent(text, rsid, rkind);
+        writeLast(text, rsid, rec.voice, rkind);
+        if (readSpeech(hostOf(rsid)) === "silent" || !audioAllowed(rsid) || inQuietHours()) {
+          send(res, 200, { ok: true, played: false, reason: "muted" });
+          return;
+        }
+        const cur = readJson(stateFile) || {};
+        const left = Number(cur.at || 0) * 1000 + Number(cur.ms || 0) - Date.now();
+        if (left > 0) {
+          send(res, 200, { ok: true, played: false, reason: "busy", wait: Math.round(left) });
+          return;
+        }
+        speak(text, rsid, rec.voice || effectiveVoice(rsid), MAX_CHARS, "up", rkind);
+        log("REPEAT:", rsid, "speak", text.slice(0, 60));
+        send(res, 200, { ok: true, played: true });
         return;
       }
       if (req.method === "POST" && route === "/limits") {
@@ -2777,6 +3350,7 @@ module.exports = {
               (info && (info.parentID || info.parent_id || info.parent)) || ""
             );
             if (cid && pid) learnParent(cid, pid);
+            if (cid) learnSessionMeta(cid, info);
           }
 
           // Диагностика: один раз за жизнь процесса пишем имя каждого события
@@ -2834,14 +3408,47 @@ module.exports = {
             continue;
           }
 
+          // Поток рассуждений: у части субагентов нет session.reasoning.ended,
+          // поэтому читаем накопленный delta-текст после паузы. Хостов не трогаем —
+          // у них остаётся штатный путь по ended. sid остаётся дочерним, поэтому
+          // speakReason помечает речь как sub и спрайт всплывает вместе со звуком.
+          if (type === "session.reasoning.delta") {
+            const sid = String(data.sessionID || "");
+            const delta = String(data.delta || "");
+            if (!sid || !delta || hostOf(sid) === sid) continue;
+            if (readReason(hostOf(sid)).mode === "off" || bubbleHidden(sid)) continue;
+            const cur = reasonDeltas.get(sid) || { text: "", timer: null };
+            cur.text = (cur.text + delta).slice(-12000);
+            if (cur.timer) clearTimeout(cur.timer);
+            cur.timer = setTimeout(() => {
+              reasonDeltas.delete(sid);
+              const text = cur.text.trim();
+              if (text) {
+                log("REASON_DELTA:", sid, text.length);
+                void speakReason(sid, text);
+              }
+            }, 1600);
+            reasonDeltas.set(sid, cur);
+            continue;
+          }
+
           if (type === "session.reasoning.ended") {
             const rsid = data.sessionID;
             const rtext = String(data.text || "").trim();
             if (!rsid || !rtext) continue;
             if (readReason(hostOf(rsid)).mode === "off") continue;
+            if (bubbleHidden(rsid)) {
+              log("SKIP: reason window inactive", rsid || "");
+              continue;
+            }
             // Модель присылает рассуждение кусками: ждём, пока текст перестанет расти.
             const prev = reasonTimers.get(rsid);
             if (prev) clearTimeout(prev);
+            // ended — финальный вариант текста: снимаем незавершившийся delta-таймер,
+            // чтобы не прочитать промежуточный кусок раньше полного.
+            const dcur = reasonDeltas.get(rsid);
+            if (dcur && dcur.timer) clearTimeout(dcur.timer);
+            reasonDeltas.delete(rsid);
             reasonTimers.set(
               rsid,
               setTimeout(() => {
@@ -2875,6 +3482,13 @@ module.exports = {
           // фразу текстом в пузыре (текст считаем так же, как для голоса).
           if (mode === "silent") {
             log("SKIP: silent mode");
+            continue;
+          }
+          // Окно неактивно, а звук выключен: пузырь не рисуется — не считаем
+          // summary/перевод и не пишем note. При активном окне режим off
+          // по-прежнему даёт текстовый пузырь.
+          if (bubbleHidden(sid)) {
+            log("SKIP: bubble hidden", sid || "");
             continue;
           }
           // Дедуп — только после проверок «молчать»: иначе фраза помечалась
@@ -2912,7 +3526,7 @@ module.exports = {
           // пузырь. У субагента настройки берём от окна-родителя: выключил
           // звук в окне — субагент молчит и спрайт не вылезает.
           const ahost = hostOf(sid);
-          if (readMutedFor(ahost) || inQuietHours()) {
+          if (!audioAllowed(ahost) || inQuietHours()) {
             if (ahost === sid) noteSilent(summary, sid, "");
             log("SKIP: muted, bubble only");
             continue;
@@ -2927,11 +3541,18 @@ module.exports = {
     // Правила общения: подмешиваем в системные инструкции первого запроса чата,
     // поэтому в переписке они не видны вообще.
     try {
-      await ctx.session.hook("context", (event) => {
+      await ctx.session.hook("context", async (event) => {
         const sid =
           event.sessionID || (event.session && event.session.id) || (event.metadata && event.metadata.sessionID) || "";
-        if (sid && rulesSeen(sid)) return;
         const user = readUser();
+        // В день рождения пересчитываем правила даже в уже существующем чате:
+        // исполняющиеся 18 лет снимают ограничения, наложенные ранее.
+        if (sid && user.birth && isBirthdayToday(user.birth)) {
+          const rkey = `${sid}:rules:${localDate()}`;
+          if (birthdayClaim(rkey)) unmarkRulesSeen(sid);
+        }
+        if (sid && rulesSeen(sid)) return;
+        const age = ageFromBirth(user.birth);
         const voice = sid ? effectiveVoice(sid) : "";
         const agentGender = genderOf(voice);
         const rules = [];
@@ -2946,12 +3567,13 @@ module.exports = {
         }
         // Характер: краткая манера речи персонажа, если её включили в настройках.
         const temper = readTemper(sid);
-        const temperText = !temper.on
+        const rawTemper = !temper.on
           ? ""
           : temper.text ||
             TEMPER_TEXT[temper.key] ||
             TEMPER_TEXT[temper.key.replace(/^px_/, "")] ||
             "";
+        const temperText = sanitizeForAge(rawTemper, sanitizeAge(user));
         if (temperText) {
           rules.push(
             `Твой характер: ${temperText}. Держи эту манеру речи в ответах, но факты, код и команды не искажай. ${OFFTOPIC_RULE.ru}`
@@ -2962,6 +3584,14 @@ module.exports = {
           rules.push("Пользователь — женщина. Обращаясь к ней, используй женский род: «ты проверила», «ты права».");
         } else if (user.gender === "m") {
           rules.push("Пользователь — мужчина. Обращаясь к нему, используй мужской род: «ты проверил», «ты прав».");
+        }
+        // Поздравление уходит только в пузырь/озвучку через вспомогательную модель.
+        // В системные инструкции и переписку ничего не добавляем — токены основного
+        // агента не тратятся.
+        if (sid) {
+          void maybeBirthday(sid, user, charName, temperText, voice).catch((e) =>
+            log("BIRTHDAY_ERR", e?.message)
+          );
         }
         if (!rules.length) return;
         if (sid) markRulesSeen(sid);

@@ -55,6 +55,18 @@ def check_bundle_markers() -> None:
         "Озвучка рассуждений",
         "Вспомогательная модель",
         "Данные пользователя",
+        "Дата рождения (необязательно)",
+        "Для возраста и поздравления в день рождения",
+        "userBirth",
+        "birth: userBirth",
+        "const sanitizeLineForAge =",
+        "(?<![\\p{L}])мат",
+        "const userAge =",
+        "const MAT_WORD_GUI =",
+        "const MILD_WORDS_GUI =",
+        "const censorProfanityGui =",
+        "sanitizeLineForAge(text ||",
+        "sanitizeLineForAge(pickClip(EN_CLICKS))",
         "Настройка персонажей",
         "Дополнительно",
         "Нужно выбрать вспомогательную модель",
@@ -79,7 +91,19 @@ def check_bundle_markers() -> None:
         "Имя персонажа",
         "CHAR_NAMES_EN",
         "muteBtn",
-        "Выключить озвучку",
+        "audioTipText",
+        "refreshTip",
+        "AUDIO_MODES",
+        "🔈",
+        "cycleAudio",
+        "makeTip",
+        "Сменить настройки плагина",
+        "hideTips",
+        'setAttribute("aria-label"',
+        "onFocusChange",
+        "Выключить звук в этом окне",
+        "Включить звук в этом окне",
+        "Заглушать, если окно не активно",
         "detailChars",
         "detailSlider",
         # Характер, манера речи, ленивые паки, пузырь, хоткеи
@@ -93,6 +117,7 @@ def check_bundle_markers() -> None:
         "ensurePack",
         "loadExternalPacks",
         "bubbleLine",
+        "bubbleChannelOn() && windowFocusedFlag &&",
         "setBubbleText",
         "BUBBLE_MODES",
         "onHotkey",
@@ -119,6 +144,25 @@ def check_bundle_markers() -> None:
         "session.id !== lastSid",
         "apply(resolveVoice(session.id), true)",
         "apply(resolveVoice(currentSid), true)",
+        # Кнопки «18+» и повтора последнего сообщения
+        "adultBtn", "adultTipText", "paintAdult", "sanitizeAgeGui",
+        "adultSlash", "transform:rotate(45deg)", "background:#ff4d4f",
+        'swapBtn.textContent = "⇄"', 'repeatBtn.textContent = "↺"',
+        "Флаг 18+ нужен уже при создании кнопки",
+        "repeatBtn", "paintRepeat", 'bridge("/repeat"', "state.birth",
+        "Повторить последнее сообщение", "Включить контент 18+",
+        # Спрайт субагента: выезд одним rAF, как в контрольном бекапе
+        'subBox.style.transform = "translateY(0)"',
+        # Ключ персонажа хоста: fx-голоса не являются ключами спрайтов
+        "let subChar = \"\"", "subChar !== charKey",
+        "let subCharPriority = false", "subCharPriority !== charPriority",
+        "showSub(voiceId, ms, text, elapsed, charKey = \"\", charPriority = false)",
+        "showSub(sub.voice, total, sub.text || \"\", elapsed, charKey, charPriority)",
+        "function subVoiceInfo(voiceId, charKey, charPriority)",
+        "if (charPriority && byChar.pack) return byChar", "if (byChar.pack) return byChar",
+        "bridge(\"/project-settings\", { projects })", "projectsBridgeReady",
+        # Скрытие только по /state, локального таймера нет
+        "Локального таймера нет",
     ]
     for marker in markers:
         if marker in text:
@@ -126,7 +170,14 @@ def check_bundle_markers() -> None:
         else:
             bad(f"в бандле нет «{marker}»")
     # Кадры паков больше не зашиваются в бандл — окно берёт их с моста.
-    for gone in ("__SPRITES__", "__TALK_PLAN__", "Object.keys(PACKS)"):
+    for gone in (
+        "__SPRITES__", "__TALK_PLAN__", "Object.keys(PACKS)",
+        # Нативные title убраны: поверх нашего тултипа вылезал второй.
+        "gear.title =", "muteBtn.title =", "swapBtn.title =",
+        "powerBtn.title =", "root.title =",
+        # системный тултип при наведении на персонажа больше не нужен
+        'el.title = "x2ai',
+    ):
         if gone in text:
             bad(f"в бандле остался «{gone}»")
         else:
@@ -176,6 +227,11 @@ def check_tts_markers() -> None:
         return
     text = TTS.read_text(encoding="utf-8", errors="replace")
     markers = [
+        # Спрайт живёт ровно пока сервер пишет speaking:true — без таймеров.
+        "function readSubState",
+        "speaking: left > 0",
+        "function immediateHostOf",
+        "X2AI_TTS_SUB_HOST",
         "function agreeGender",
         "function stripCode",
         "function decorate",
@@ -212,9 +268,58 @@ def check_tts_markers() -> None:
         "function tabOpen",
         "x2ai-open-sessions.json",
         "styleOverride",
-        "tempers: TEMPER_TEXT",
-        "X2AI_TTS_SUB_HOST",
+        "tempers: sanitizeTempers(TEMPER_TEXT",
+        "function readParentsMap",
+        "const ihost = immediateHostOf(sid) || shost",
+        "env.X2AI_TTS_SUB_HOST = ihost",
+        "const subChar = subCharFor(sid, ihost)",
+        "env.X2AI_TTS_SUB_CHAR = subChar.char",
+        'env.X2AI_TTS_SUB_CHAR_PRIORITY = subChar.priority ? "1" : "0"',
+        "function learnSessionMeta", "function subProjectFor", "function subCharFor", "subCharCache",
+        "SESSION_META_FILE", "AGENT_PROJECTS_FILE", "PROJECT_PACKS_FILE", "SUB_CHARS_FILE",
+        'charPriority: Boolean(s.char_priority)', 'route === "/project-settings"',
         "X2AI_TTS_SUB_VOICE",
+        "FOCUS_FILE",
+        "function audioAllowed",
+        "function bubbleHidden",
+        "session.reasoning.delta",
+        "const reasonDeltas = new Map()",
+        "REASON_DELTA:",
+        "hostOf(sid) === sid",
+        "SKIP: reason bubble hidden",
+        "SKIP: bubble hidden",
+        "function normalizeBirth",
+        "function ageFromBirth",
+        "function localDate",
+        "function sanitizeForAge",
+        "(?<![\\p{L}])мат",
+        "const MAT_WORD_RE =",
+        "const MILD_WORDS =",
+        "function censorProfanity",
+        "let text = sanitizeForAge(raw",
+        "sanitizeForAge(raw, sanitizeAge(readUser()), false)",
+        "SAY: sanitized",
+        # «18+» и повтор последнего сообщения
+        "function adultEnabled",
+        "function sanitizeAge",
+        "adult: adultEnabled(readUser())",
+        "birth: readUser().birth",
+        "hasLast:",
+        "const LAST_FILE =",
+        "function writeLast",
+        "function readLast",
+        'route === "/repeat"',
+        "REPEAT:",
+        "sid: hostOf(sid) || sid",
+        "async function maybeBirthday",
+        "BIRTHDAY_CLAIMS",
+        "мягкие заменители",
+        "квадратиками",
+        "function writeFocusFor",
+        "function settingsSid",
+        "settingsSid(payload.sid",
+        "X2AI_TTS_AUDIO_MODE",
+        "X2AI_TTS_FOCUSED",
         "function clearSubState",
     ]
     for marker in markers:
@@ -252,7 +357,17 @@ def check_server() -> None:
     text = SERVER.read_text(encoding="utf-8")
     for marker in (
         "fx_spec", "emotion", "CHUNK_CHARS", "announce_playback", "setproctitle",
-        "SUBSTATE", "hide_sub_state", "owner_hit", "sub_host", "sub_voice",
+        "SUBSTATE", "hide_sub_state", "owner_hit", "sub_host", "sub_voice", "sub_char",
+        "sub_char = str(req.get(\"sub_char\")", '"sub_char": sub_char',
+        'sub_char_priority = bool(req.get("sub_char_priority"))',
+        '"sub_char_priority": sub_char_priority',
+        '"char_priority": bool(sub.get("sub_char_priority", False))',
+        "window_focused", "audio_mode", '"focused": focused',
+        # Канал гасится только когда в очереди нет других фрагментов — без таймеров.
+        "def sub_has_queued",
+        'if item.get("sub") and not sub_has_queued(item.get("sid", "")):',
+        '''                    if stopped_sub:
+                        hide_sub_state(stop_sid)''',
     ):
         if marker in text:
             ok(f"server: «{marker}»")
@@ -276,7 +391,11 @@ def check_send() -> None:
         bad("send.py: синтаксис", res.stderr.strip()[:200])
     else:
         ok("send.py: синтаксис")
-    for marker in ("X2AI_TTS_SUB", "X2AI_TTS_SUB_HOST", "X2AI_TTS_SUB_VOICE"):
+    for marker in (
+        "X2AI_TTS_SUB", "X2AI_TTS_SUB_HOST", "X2AI_TTS_SUB_VOICE", "X2AI_TTS_SUB_CHAR",
+        "X2AI_TTS_SUB_CHAR_PRIORITY", '"sub_char_priority"',
+        "X2AI_TTS_AUDIO_MODE", "X2AI_TTS_FOCUSED", "audio_mode", "focused",
+    ):
         if marker in text:
             ok(f"send.py: «{marker}»")
         else:

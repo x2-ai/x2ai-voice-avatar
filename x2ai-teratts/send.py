@@ -38,6 +38,11 @@ def main() -> int:
             "sub": os.environ.get("X2AI_TTS_SUB") == "1",
             "sub_host": os.environ.get("X2AI_TTS_SUB_HOST") or "",
             "sub_voice": os.environ.get("X2AI_TTS_SUB_VOICE") or "",
+            "sub_char": os.environ.get("X2AI_TTS_SUB_CHAR") or "",
+            "sub_char_priority": os.environ.get("X2AI_TTS_SUB_CHAR_PRIORITY") == "1",
+            # Режим звука окна-хоста и его фокус: субагент наследует настройку.
+            "audio_mode": os.environ.get("X2AI_TTS_AUDIO_MODE") or "",
+            "focused": os.environ.get("X2AI_TTS_FOCUSED") == "1",
         }
     ).encode() + b"\n"
 

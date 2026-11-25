@@ -47,6 +47,9 @@ STATE = Path(os.environ.get("TERATTS_STATE", HOME / ".config/opencode/x2ai-terat
 # Спрайт субагента живёт в отдельном канале: общий STATE основной чат
 # перезаписывает своими рассуждениями каждую секунду.
 SUBSTATE = Path(os.environ.get("TERATTS_SUB_STATE", HOME / ".config/opencode/x2ai-subagent.state"))
+# Фокус окон пишет GUI-плагин; сервер читает его перед проигрыванием, чтобы
+# режим «только в активном окне» работал и для фраз, уже стоящих в очереди.
+FOCUS = Path(os.environ.get("TERATTS_FOCUS", HOME / ".config/opencode/x2ai-window-focus.json"))
 VOICE = os.environ.get("TERATTS_VOICE", "ru_f1")
 _VFILE = HOME / ".config/opencode/teratts-voice.txt"
 try:
@@ -599,12 +602,44 @@ def main() -> int:
     play_q: "queue.Queue[dict]" = queue.Queue(maxsize=6)
     current: dict = {"proc": None}
 
+    def window_focused(sid: str) -> bool:
+        """Фокус окна по файлу GUI; нет записи — не глушим."""
+        if not sid:
+            return True
+        try:
+            rec = json.loads(FOCUS.read_text(encoding="utf-8") or "{}")
+        except Exception:
+            return True
+        if not isinstance(rec, dict) or not isinstance(rec.get(sid), bool):
+            return True
+        if not rec[sid]:
+            return False
+        stamps = rec.get("at")
+        at = float((stamps or {}).get(sid) or 0) if isinstance(stamps, dict) else 0
+        return not at or time.time() * 1000 - at < 15000
+
     def player_worker() -> None:
         while True:
             item = play_q.get()
             if item is None:
                 return
             wav = item["wav"]
+            # Фокус мог уйти, пока фраза стояла в очереди: режим «только в
+            # активном окне» она уже не должна звучать.
+            if item.get("audio_mode") == "active":
+                host = item.get("sub_host") or item.get("sid", "")
+                # Запрос несёт фокус, зафиксированный в момент речи; файл —
+                # только запасной источник, если поле не пришло.
+                focused = item.get("focused")
+                if focused is None:
+                    focused = window_focused(host)
+                if not focused:
+                    log(f"skip: window not focused {host}")
+                    try:
+                        wav.unlink()
+                    except OSError:
+                        pass
+                    continue
             if not PLAYER:
                 log("no audio player: install alsa-utils or pulseaudio-utils")
                 try:
@@ -631,7 +666,7 @@ def main() -> int:
                 item,
             )
             proc.wait()
-            if item.get("sub"):
+            if item.get("sub") and not sub_has_queued(item.get("sid", "")):
                 hide_sub_state(item.get("sid", ""))
             current["proc"] = None
             current["item"] = None
@@ -667,6 +702,15 @@ def main() -> int:
             return
         cur.update({"speaking": False, "ms": 0, "at": 0})
         write_sub_state(cur)
+
+    def sub_has_queued(sid: str) -> bool:
+        """Есть ли в очереди ещё фрагменты этого же субагента.
+
+        Никаких таймеров: канал живёт ровно до конца последнего фрагмента,
+        поэтому скорость озвучки и длина пауз значения не имеют.
+        """
+        with play_q.mutex:
+            return any(i.get("sub") and i.get("sid") == sid for i in play_q.queue)
 
     def owner_hit(item: dict, stop_sid: str) -> bool:
         """Стоп по sid окна должен глушить и его субагентов."""
@@ -706,6 +750,8 @@ def main() -> int:
                     "sid": sid,
                     "host": sub.get("sub_host", ""),
                     "voice": sub.get("sub_voice", ""),
+                    "char": sub.get("sub_char", ""),
+                    "char_priority": bool(sub.get("sub_char_priority", False)),
                     "text": text[:4000],
                     "kind": kind,
                     "at": state["at"],
@@ -804,6 +850,10 @@ def main() -> int:
                 sub = bool(req.get("sub"))
                 sub_host = str(req.get("sub_host") or "")
                 sub_voice = str(req.get("sub_voice") or "")
+                sub_char = str(req.get("sub_char") or "")
+                sub_char_priority = bool(req.get("sub_char_priority"))
+                audio_mode = str(req.get("audio_mode") or "")
+                focused = bool(req.get("focused"))
                 scale = float(req.get("duration_scale", 1.0))
                 emotion = str(req.get("emotion") or "").strip() or None
                 if emotion == "up":
@@ -842,6 +892,10 @@ def main() -> int:
                     "sub": sub,
                     "sub_host": sub_host,
                     "sub_voice": sub_voice,
+                    "sub_char": sub_char,
+                    "sub_char_priority": sub_char_priority,
+                    "audio_mode": audio_mode,
+                    "focused": focused,
                 }
                 try:
                     play_q.put_nowait(item)

@@ -135,8 +135,13 @@ cp -r plugins/x2ai-avatar ~/.config/opencode/plugins/
 - **Правый клик** по персонажу — следующий доступный персонаж вместе с голосом.
 - **Левый клик** — короткая реплика.
 - **Шестерёнка** слева — панель настроек.
-- **Круглая кнопка ↻** — сменить персонажа.
-- **Круглая кнопка 🔊/🔇** — мгновенно заглушить или вернуть звук.
+- **Круглая кнопка ⇄** — сменить персонажа.
+- **Круглая кнопка 🔊/🔈/🔇** — звук всегда / только в активном окне / выключен.
+- **Круглая кнопка 18+** — включить/выключить контент 18+; видна только после
+  подтверждённого возраста ≥18. Включено — обычная кнопка, выключено — с
+  красной диагональной чертой сверху вниз.
+- **Круглая кнопка ↺** — повторить последнее сообщение; появляется только когда
+  в чате уже была фраза. Повтор не вызывает основного агента.
 
 ### Панель
 
@@ -144,7 +149,7 @@ cp -r plugins/x2ai-avatar ~/.config/opencode/plugins/
 
 | раздел | что внутри |
 | --- | --- |
-| **Данные пользователя** | имя и род пользователя для пересказа и правил |
+| **Данные пользователя** | имя, род и дата рождения: возраст снимает ограничения 18+, в день рождения auxiliary-модель поздравляет в стиле персонажа |
 | **Настройка персонажей** | пак, список персонажей с галочками, кнопки выбрать (✓) и настроить (⚙), а также **«Добавить пак»** |
 | **Вспомогательная модель** | модель для пересказа и перевода, поиск и постраничный список |
 | **Дополнительно** | скорость, тихие часы, «держать движок в памяти», пузырь, горячие клавиши, реакция на ошибки, экспорт/импорт настроек, проверка/стоп/повтор |
@@ -368,10 +373,34 @@ python3 tools/smoke.py
 | `GET /models`, `GET /model`, `GET /user` | вспомогательная модель и данные пользователя |
 | `GET /limits`, `GET /log`, `GET /demo` | лимиты, лог, демо |
 | `GET /project` | каталог активного проекта |
+| `POST /project-settings` | настройки проектов окна (пак + включённые персонажи) для субагентов |
 | `POST /say`, `POST /stop`, `POST /test` | сказать, остановить, проверка звука |
 | `POST /voice`, `POST /speech` | смена персонажа, режимы озвучки |
 | `POST /power`, `POST /open` | общий выключатель, список открытых чатов |
 | `POST /settings/export`, `POST /settings/import` | экспорт/импорт настроек |
+
+### Субагенты и проекты
+
+Если у проекта субагента найден пак, спрайт берётся из него и имеет
+приоритет над голосом; иначе спрайт выбирается по голосу, как в основном окне.
+Плагин узнаёт агента и каталог сессии из событий `session.created` /
+`session.updated` и хранит их в
+`~/.config/opencode/x2ai-session-meta.json`. Явная привязка агента к проекту
+лежит в `~/.config/opencode/x2ai-agent-projects.json`:
+
+```json
+{
+  "x2ai-image-gen": "/Users/sergejlitvinenko/Documents/ГРАФИКА"
+}
+```
+
+Значение — абсолютный путь, `~/путь`, имя каталога в `~/Documents` или объект
+`{"dir": "...", "pack": "..."}`. Так `/img` получает пак ГРАФИКИ без
+хардкода в команде. Если привязки нет, берётся каталог самой сессии (или
+родителя), а пак и включённые персонажи — из настроек проектов окна, которые
+окно присылает в `POST /project-settings`. Выбор персонажа устойчив для сессии
+(`~/.config/opencode/x2ai-subagent-chars.json`); без проектного пака спрайт
+ведёт себя как раньше — по голосу, с запасным ключом персонажа окна.
 
 ### Правила рода и имени
 
@@ -547,8 +576,12 @@ Restart the window. The character appears bottom-left.
 - **Right-click** the character — next available character with its voice.
 - **Left-click** — a short line.
 - **Gear** on the left — settings panel.
-- **Round ↻** — switch character.
-- **Round 🔊/🔇** — mute / unmute instantly.
+- **Round ⇄** — switch character.
+- **Round 🔊/🔈/🔇** — sound on / only in the active window / muted.
+- **Round 18+** — turn adult content on/off; shown only when the confirmed age is 18+.
+  On — a normal button, off — a red diagonal strike from top-left to bottom-right.
+- **Round ↺** — repeat the last message; appears only after the first line in the chat.
+  Repeating never calls the main agent.
 
 ### Panel
 
@@ -556,7 +589,7 @@ The main menu opens submenus with a «Back» button:
 
 | section | contents |
 | --- | --- |
-| **User data** | user name and gender for summaries and rules |
+| **User data** | name, gender and birthday: age lifts 18+ restrictions, and the auxiliary model greets the user in the character's style on their birthday |
 | **Characters** | pack, character list with checkboxes, select (✓) and configure (⚙), plus **«Add pack»** |
 | **Auxiliary model** | model for summarising and translating, search and paginated list |
 | **Advanced** | speed, quiet hours, «keep engine in memory», bubble, hotkeys, error reactions, export/import, test/stop/replay |
@@ -782,10 +815,33 @@ The server plugin runs an HTTP bridge on `127.0.0.1:47821` (override with
 | `GET /models`, `GET /model`, `GET /user` | auxiliary model and user data |
 | `GET /limits`, `GET /log`, `GET /demo` | limits, log, demo |
 | `GET /project` | active project directory |
+| `POST /project-settings` | window project settings (pack + enabled characters) for subagents |
 | `POST /say`, `POST /stop`, `POST /test` | speak, stop, sound check |
 | `POST /voice`, `POST /speech` | switch character, speech modes |
 | `POST /power`, `POST /open` | global power switch, list of open chats |
 | `POST /settings/export`, `POST /settings/import` | settings export/import |
+
+### Subagents and projects
+
+If the subagent's project has a pack, its sprite comes from that pack and takes
+priority over the voice; otherwise the sprite is chosen by voice, as in the main
+window. The plugin learns the agent and session directory from
+`session.created` / `session.updated` and keeps them in
+`~/.config/opencode/x2ai-session-meta.json`. Explicit agent bindings live in
+`~/.config/opencode/x2ai-agent-projects.json`:
+
+```json
+{
+  "x2ai-image-gen": "/Users/sergejlitvinenko/Documents/ГРАФИКА"
+}
+```
+
+A binding can be an absolute path, `~/path`, a directory name under `~/Documents`,
+or an object `{"dir": "...", "pack": "..."}`. This lets `/img` get the ГРАФИКА
+pack without a hardcode in the command. With no binding, the session (or parent)
+directory is used, and the pack plus enabled characters come from the window's
+project settings sent through `POST /project-settings`. The character is sticky
+per session (`~/.config/opencode/x2ai-subagent-chars.json`).
 
 ### Gender and name rules
 

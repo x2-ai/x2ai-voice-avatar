@@ -1901,6 +1901,7 @@ const speedEmotion = (engine) => {
 // pack === "" — «по умолчанию»: берутся глобальные настройки.
 const PROJECTS_KEY = "x2ai-avatar:projects";
 let projects = {};
+let projectsBridgeReady = false;
 try {
   const raw = JSON.parse(localStorage.getItem(PROJECTS_KEY) || "{}");
   if (raw && typeof raw === "object") projects = raw;
@@ -1910,6 +1911,14 @@ const saveProjects = () => {
   try {
     localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects));
   } catch (e) {}
+  // Плагин выбирает персонажа suбагентов по паку их проекта — он должен видеть
+  // те же настройки проектов, что и окно. Мост объявлен ниже функцией, поэтому
+  // зовём только после его инициализации.
+  if (projectsBridgeReady) {
+    try {
+      bridge("/project-settings", { projects }).catch(() => {});
+    } catch (e) {}
+  }
 };
 const projectEntry = (dir) => (dir && projects[dir]) || {};
 const projectPack = (dir) => {
@@ -2164,6 +2173,11 @@ const I18N = {
     "Загружено персонажей: {n}": "Characters loaded: {n}",
     "Имя (необязательно)": "Name (optional)",
     "Как обращаться к тебе в пересказе": "How to address you in the summary",
+    "Дата рождения (необязательно)": "Date of birth (optional)",
+    "Для возраста и поздравления в день рождения": "For age and birthday greetings",
+    "Включить контент 18+": "Enable 18+ content",
+    "Выключить контент 18+": "Disable 18+ content",
+    "Повторить последнее сообщение": "Repeat last message",
     "Не указан": "Not specified",
     "Мужской": "Male",
     "Женский": "Female",
@@ -2504,22 +2518,35 @@ function createView(ctx) {
   let subActive = false;
   let subVoice = "";      // ключ кадра в манифесте (обычно с px_)
   let subRawVoice = "";   // сырой голос от сервера, для сравнения в poll
+  let subChar = "";       // ключ персонажа хоста — запасной спрайт для fx-голосов
+  let subCharPriority = false; // true — ключ из пака проекта suбагента
   let subAt = 0;
-  let subTimer = null;
   let subStep = null;
   // Сервер отдаёт базовый голос (fx_demoness), а кадры в PACK_INDEX лежат
   // под px_fx_demoness. packKey() не добавит префикс, если голос отсутствует
   // в активном паке — тогда frame() вернёт прозрачный EMPTY_FRAME. Ищем ключ
   // прямо по манифесту и сразу узнаём пак, который надо подгрузить.
-  function subVoiceInfo(voiceId) {
-    const raw = String(voiceId || "").replace(/^px_/, "");
-    const prefixed = "px_" + raw;
-    for (const nm of packList()) {
-      const list = PACK_INDEX[nm] || [];
-      if (list.includes(prefixed)) return { key: prefixed, pack: nm };
-      if (list.includes(raw)) return { key: raw, pack: nm };
-    }
-    return { key: prefixed, pack: "" };
+  function subVoiceInfo(voiceId, charKey, charPriority) {
+    const lookup = (id) => {
+      const raw = String(id || "").replace(/^px_/, "");
+      const prefixed = "px_" + raw;
+      for (const nm of packList()) {
+        const list = PACK_INDEX[nm] || [];
+        if (list.includes(prefixed)) return { key: prefixed, pack: nm };
+        if (list.includes(raw)) return { key: raw, pack: nm };
+      }
+      return { key: prefixed, pack: "" };
+    };
+    const byVoice = lookup(voiceId);
+    // Ключ из пака проекта субагента имеет приоритет над голосом. Обычный
+    // char-канал (персонаж окна-хоста для fx-пресетов) остаётся запасным.
+    const byChar = charKey ? lookup(charKey) : { key: "", pack: "" };
+    if (charPriority && byChar.pack) return byChar;
+    if (byVoice.pack) return byVoice;
+    // fx_cat и ему подобные — пресеты движка, в манифесте спрайтов их нет.
+    // Тогда берём ключ персонажа окна-хоста, присланный вместе со звуком.
+    if (byChar.pack) return byChar;
+    return byVoice;
   }
   // Сторона субагента: противоположная основному персонажу. Основной справа
   // (box.style.left === "auto", выставлено applySide) → субагент слева, и
@@ -2552,14 +2579,14 @@ function createView(ctx) {
   function hideSub() {
     if (!subActive) return;
     subActive = false;
-    if (subTimer) clearTimeout(subTimer);
+    subChar = "";
+    subCharPriority = false;
     if (subStep) clearTimeout(subStep);
-    subTimer = null;
     subStep = null;
     subBox.style.transform = "translateY(100%)";
   }
-  function showSub(voiceId, ms, text, elapsed) {
-    const info = subVoiceInfo(voiceId);
+  function showSub(voiceId, ms, text, elapsed, charKey = "", charPriority = false) {
+    const info = subVoiceInfo(voiceId, charKey, charPriority);
     subVoice = info.key;
     subRawVoice = String(voiceId || "");
     placeSub();
@@ -2616,7 +2643,8 @@ function createView(ctx) {
         };
         step();
       }
-      subTimer = setTimeout(hideSub, Math.max(400, total - skipMs + 350));
+      // Скрытие приходит из /state (сервер гасит канал после последнего
+      // фрагмента). Локального таймера нет: он не знает о смене скорости.
     });
   }
 
@@ -2660,7 +2688,7 @@ function createView(ctx) {
     img.src = frame(voice, moodFrame());
     moodFrameShown = moodFrame();
     if (moodState.value !== "awake") setMood(moodState.value, true);
-    root.title = `x2ai · ${charName(voice)} · ${voice}`;
+    root.setAttribute("aria-label", `x2ai · ${charName(voice)} · ${voice}`);
     applyHeightFor(packKey(next));
     applySide(packKey(next));
     applyPrefsFor(packKey(next));
@@ -2670,7 +2698,7 @@ function createView(ctx) {
   const gear = document.createElement("button");
   gear.type = "button";
   gear.textContent = "⚙";
-  gear.title = t("Настройки персонажа");
+  gear.setAttribute("aria-label", t("Сменить настройки плагина"));
   gear.style.cssText = [
     "position:absolute",
     "left:0",
@@ -2690,16 +2718,34 @@ function createView(ctx) {
   ].join(";");
   box.appendChild(gear);
 
-  // Между настройками и сменой персонажа — включение/выключение озвучки.
-  // Это отдельный флаг: настройки персонажа (режим, рассуждения) не меняются.
-  let mutedState = false;
-  // Пузырь объявлен ниже: тихая ссылка, чтобы mute и загрузка настроек могли
-  // перерисовать его, не зная порядка объявлений.
+  // Между настройками и сменой персонажа — три режима звука:
+  //   🔊 on     — всегда включён в этом окне;
+  //   🔈 active — включён, только когда это окно в фокусе ОС;
+  //   🔇 off    — выключен в этом окне.
+  // Настройка независимая у каждого окна/чата; субагент берёт её по hostOf(sid).
+  const AUDIO_MODES = ["on", "active", "off"];
+  let audioMode = "on";
+  let windowFocusedFlag = true;
+  let mutedState = false; // эффективное «звук выключен» для пузыря и клипов
+  // Флаг 18+ нужен уже при создании кнопки (aria-label), поэтому объявляем
+  // его здесь, до блока «Данные пользователя», иначе TDZ роняет весь GUI.
+  let userAdult = false;
+  // Надпись кнопки и подсказки — это действие СЛЕДУЮЩЕГО клика:
+  //   on → заглушать, если окно не активно; active → выключить;
+  //   off → включить в этом окне всегда.
+  const audioTipText = () => {
+    if (audioMode === "on") return "Заглушать, если окно не активно";
+    if (audioMode === "active") return "Выключить звук в этом окне";
+    return "Включить звук в этом окне";
+  };
+  // Пузырь и подсказка объявлены ниже: тихие ссылки, чтобы режим звука
+  // перерисовывал их, не зная порядка объявлений.
   let repaintBubble = () => {};
+  let refreshTip = () => {};
   const muteBtn = document.createElement("button");
   muteBtn.type = "button";
   muteBtn.textContent = "🔊";
-  muteBtn.title = t("Выключить озвучку");
+  muteBtn.setAttribute("aria-label", t(audioTipText()));
   muteBtn.style.cssText = [
     "position:absolute",
     "left:0",
@@ -2718,36 +2764,106 @@ function createView(ctx) {
     "transition:opacity 120ms ease",
   ].join(";");
   const paintMute = () => {
-    muteBtn.textContent = mutedState ? "🔇" : "🔊";
-    muteBtn.title = t(mutedState ? "Включить озвучку" : "Выключить озвучку");
+    mutedState = audioMode === "off" || (audioMode === "active" && !windowFocusedFlag);
+    muteBtn.textContent = audioMode === "active" ? "🔈" : mutedState ? "🔇" : "🔊";
+    muteBtn.setAttribute("aria-label", t(audioTipText()));
+    refreshTip(muteBtn);
   };
-  const setMuted = (next) => {
-    mutedState = Boolean(next);
+  const nextAudioMode = () => AUDIO_MODES[(AUDIO_MODES.indexOf(audioMode) + 1) % AUDIO_MODES.length];
+  const setAudioMode = (next) => {
+    audioMode = AUDIO_MODES.includes(next) ? next : "on";
+    const wasMuted = mutedState;
     paintMute();
-    // Mute только для этого чата: соседние вкладки продолжают говорить.
-    bridge("/speech", { muted: mutedState, sid: currentSid || "" }).catch(() => {});
+    // Только для этого чата: соседние окна продолжают жить своей настройкой.
+    bridge("/speech", { audioMode, muted: audioMode === "off", sid: currentSid || "" }).catch(() => {});
     // Глушим звук и артикуляцию, но текст остаётся: при режиме «только при
     // отключённом звуке» пузырь как раз в этот момент и появляется.
-    if (mutedState) stopAll();
+    if (mutedState && !wasMuted) stopAll();
     repaintBubble();
   };
+  const cycleAudio = () => setAudioMode(nextAudioMode());
   muteBtn.onclick = (ev) => {
     ev.stopPropagation();
-    setMuted(!mutedState);
+    cycleAudio();
   };
   box.appendChild(muteBtn);
 
-  // Третья кнопка — сменить персонажа (то же, что кнопка в панели).
+  // Под кнопкой звука — выключатель контента 18+. Показывается только тем,
+  // чей возраст подтверждён как >=18; для остальных кнопки просто нет и
+  // сервер всё равно игнорирует флаг при прямом запросе.
+  const adultTipText = () => (userAdult ? "Выключить контент 18+" : "Включить контент 18+");
+  const adultBtn = document.createElement("button");
+  adultBtn.type = "button";
+  adultBtn.textContent = "18+";
+  adultBtn.setAttribute("aria-label", t(adultTipText()));
+  adultBtn.style.cssText = [
+    "position:absolute",
+    "left:0",
+    "top:54px",
+    "width:22px",
+    "height:22px",
+    "padding:0",
+    "border-radius:50%",
+    "border:1px solid rgba(255,255,255,.25)",
+    "background:rgba(20,20,24,.78)",
+    "color:#ddd",
+    "font-size:9px",
+    "line-height:1",
+    "cursor:pointer",
+    "opacity:0",
+    "display:none",
+    "overflow:hidden",
+    "transition:opacity 120ms ease",
+  ].join(";");
+  // Диагональная красная черта поверх «18+»: text-decoration умеет только
+  // горизонтальную, поэтому рисуем отдельный элемент и поворачиваем его.
+  const adultSlash = document.createElement("span");
+  adultSlash.setAttribute("aria-hidden", "true");
+  adultSlash.style.cssText = [
+    "position:absolute",
+    "left:-2px",
+    "top:10px",
+    "width:26px",
+    "height:2px",
+    "background:#ff4d4f",
+    "border-radius:2px",
+    "transform:rotate(45deg)",
+    "transform-origin:center",
+    "pointer-events:none",
+  ].join(";");
+  adultBtn.appendChild(adultSlash);
+  const paintAdult = () => {
+    const age = userAge();
+    const show = age !== null && age >= 18;
+    adultBtn.style.display = show ? "" : "none";
+    // Включено — обычная кнопка; выключено — красная диагональ сверху вниз
+    // (слева-направо), как перечёркнутый значок. Цвет самой кнопки не трогаем.
+    adultSlash.style.display = userAdult ? "none" : "";
+    adultBtn.setAttribute("aria-label", t(adultTipText()));
+    refreshTip(adultBtn);
+    repaintBubble();
+  };
+  adultBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    const age = userAge();
+    if (age === null || age < 18) return;
+    userAdult = !userAdult;
+    paintAdult();
+    bridge("/user", { name: userName, gender: userGender, birth: userBirth, adult: userAdult }).catch(() => {});
+  };
+  box.appendChild(adultBtn);
+
+  // Следующая кнопка — сменить персонажа (то же, что кнопка в панели).
   const swapBtn = document.createElement("button");
   swapBtn.type = "button";
-  swapBtn.textContent = "↻";
-  swapBtn.title = t("Следующий персонаж из пака");
+  swapBtn.textContent = "⇄";
+  swapBtn.setAttribute("aria-label", t("Следующий персонаж из пака"));
   // Стиль задаём явно: чтение gear.style.cssText нормализует пробелы
   // («top: 2px»), и replace не срабатывал — кнопка накрывала шестерёнку.
   swapBtn.style.cssText = [
     "position:absolute",
     "left:0",
-    "top:54px",
+    "top:80px",
     "width:22px",
     "height:22px",
     "padding:0",
@@ -2763,9 +2879,48 @@ function createView(ctx) {
   ].join(";");
   swapBtn.onclick = (ev) => {
     ev.stopPropagation();
+    hideTips(); // смена персонажа — действие одноразовое, подсказку убираем
     nextCharacter();
   };
   box.appendChild(swapBtn);
+
+  // Повтор последней фразы — над кнопкой питания. Кнопка появляется только
+  // после того, как в этом чате действительно что-то было сказано; текст и
+  // голос берутся из плагина, без вызова основного агента.
+  let lastMessageAvailable = false;
+  const repeatBtn = document.createElement("button");
+  repeatBtn.type = "button";
+  repeatBtn.textContent = "↺";
+  repeatBtn.setAttribute("aria-label", t("Повторить последнее сообщение"));
+  repeatBtn.style.cssText = [
+    "position:absolute",
+    "left:10px",
+    "bottom:38px",
+    "width:22px",
+    "height:22px",
+    "padding:0",
+    "border-radius:50%",
+    "border:1px solid rgba(255,255,255,.25)",
+    "background:rgba(20,20,24,.78)",
+    "color:#ddd",
+    "font-size:13px",
+    "line-height:1",
+    "cursor:pointer",
+    "opacity:0",
+    "display:none",
+    "z-index:4",
+    "pointer-events:auto",
+    "transition:opacity 120ms ease",
+  ].join(";");
+  const paintRepeat = () => {
+    repeatBtn.style.display = lastMessageAvailable && pluginOn() ? "" : "none";
+  };
+  repeatBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    hideTips(); // действие одноразовое, подсказку убираем
+    bridge("/repeat", { sid: currentSid || "" }).catch(() => {});
+  };
+  root.appendChild(repeatBtn);
 
   // Кнопка питания: общий выключатель плагина. Живёт прямо в root, а не в box:
   // при выключении box вместе со спрайтом и панелью прячется, а кнопка
@@ -2773,7 +2928,7 @@ function createView(ctx) {
   const powerBtn = document.createElement("button");
   powerBtn.type = "button";
   powerBtn.textContent = "⏻";
-  powerBtn.title = t("Выключить плагин");
+  powerBtn.setAttribute("aria-label", t("Выключить плагин"));
   powerBtn.style.cssText = [
     "position:absolute",
     "left:10px",
@@ -2794,6 +2949,68 @@ function createView(ctx) {
     "transition:opacity 120ms ease",
   ].join(";");
   root.appendChild(powerBtn);
+
+  // Подсказки справа от четырёх кнопок: тот же тёмный фон, рамка и шрифт,
+  // что у самих круглых кнопок. Появляются по наведению и не ловят клики.
+  // У кнопок звука и питания текст — действие следующего клика, поэтому он
+  // обновляется прямо на месте после клика; у настроек и смены персонажа
+  // значение одно, и подсказка после клика просто прячется.
+  const tips = [];
+  const hideTips = () => {
+    for (const tip of tips) tip.style.display = "none";
+  };
+  const placeTip = (tip, btn) => {
+    const b = btn.getBoundingClientRect();
+    const r = root.getBoundingClientRect();
+    let left = b.right - r.left + 6;
+    if (left + tip.offsetWidth > window.innerWidth - 6) {
+      left = b.left - r.left - 6 - tip.offsetWidth;
+    }
+    tip.style.left = `${Math.max(4, Math.round(left))}px`;
+    tip.style.top = `${Math.round(b.top - r.top + (b.height - tip.offsetHeight) / 2)}px`;
+  };
+  const showTip = (btn) => {
+    const rec = btn._x2aiTip;
+    if (!rec) return;
+    hideTips();
+    rec.tip.textContent = t(rec.textOf());
+    rec.tip.style.display = "block";
+    placeTip(rec.tip, btn);
+  };
+  refreshTip = (btn) => {
+    const rec = btn._x2aiTip;
+    if (!rec || rec.tip.style.display === "none") return;
+    showTip(btn);
+  };
+  const makeTip = (btn, textOf) => {
+    const tip = document.createElement("div");
+    tip.style.cssText = [
+      "position:absolute",
+      "display:none",
+      "padding:3px 8px",
+      "border-radius:7px",
+      "border:1px solid rgba(255,255,255,.25)",
+      "background:rgba(20,20,24,.94)",
+      "color:#ddd",
+      "font-size:11px",
+      "line-height:1.3",
+      "white-space:nowrap",
+      "pointer-events:none",
+      "z-index:30",
+      "box-shadow:0 4px 14px rgba(0,0,0,.45)",
+    ].join(";");
+    root.appendChild(tip);
+    tips.push(tip);
+    btn._x2aiTip = { tip, textOf };
+    btn.addEventListener("mouseenter", () => showTip(btn));
+    btn.addEventListener("mouseleave", hideTips);
+  };
+  makeTip(gear, () => "Сменить настройки плагина");
+  makeTip(muteBtn, audioTipText);
+  makeTip(adultBtn, adultTipText);
+  makeTip(swapBtn, () => "Следующий персонаж из пака");
+  makeTip(repeatBtn, () => "Повторить последнее сообщение");
+  makeTip(powerBtn, () => (pluginOn() ? "Выключить плагин" : "Включить плагин"));
 
   const panel = document.createElement("div");
   panel.style.cssText = [
@@ -2837,7 +3054,59 @@ function createView(ctx) {
   // Обращение к пользователю: имя (пустое = не использовать) и род ("", "m", "f").
   let userName = "";
   let userGender = "";
+  let userBirth = "";
   let userLoaded = false;
+
+  // Реплики по клику и смене персонажа цензурируются так же, как промпты.
+  // Логика повторяет серверную sanitizeForAge (x2ai-tts-done.js): иначе при
+  // выключенном звуке пузырь показал бы текст напрямую, минуя сервер.
+  // Здесь не дописываем правило про мат — заменяем сами слова в готовой фразе.
+  const MAT_WORD_GUI =
+    /(?<![\p{L}])(?:(?:на|за|вы|от|отъ|у|уё|по|до|при|с|съ|об|подъ|пере)?(?:хуй|хуя|хуе|хуё|хуев|пизд|еба|ёба|ебис|ебись|бля|бляд|сук|мудак|долбо[её]б)[а-яё]*)(?![\p{L}])/giu;
+  const MILD_WORDS_GUI = ["блин", "пипец", "капец", "ё-моё"];
+  const PROFANITY_GUI =
+    /(?<![\p{L}])(?:мат|матом|матерится|матершинниц|ругательств[\p{L}]*|сквернослов[\p{L}]*|нецензурн[\p{L}]*|даёт согласие на это)(?![\p{L}])/iu;
+  const ADULT_GUI_RE = /(?:18\+|порно|nsfw|adult\s+content|секс)/i;
+  const userAge = () => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(userBirth || ""));
+    if (!m) return null;
+    const b = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    const now = new Date();
+    if (isNaN(b.getTime()) || b > now) return null;
+    let age = now.getFullYear() - b.getFullYear();
+    if (now.getMonth() < b.getMonth() || (now.getMonth() === b.getMonth() && now.getDate() < b.getDate())) age--;
+    return age >= 0 && age <= 150 ? age : null;
+  };
+  // Возраст для санитизации: взрослый с выключенным «18+» приравнивается
+  // к несовершеннолетнему — сервер считает так же (sanitizeAge).
+  const sanitizeAgeGui = () => {
+    const age = userAge();
+    if (age === null || age < 18) return age;
+    return userAdult ? age : 17;
+  };
+  const censorProfanityGui = (text, age) => {
+    if (age === null || age === undefined || age >= 18) return String(text || "");
+    let n = 0;
+    return String(text || "").replace(MAT_WORD_GUI, () => MILD_WORDS_GUI[n++ % MILD_WORDS_GUI.length]);
+  };
+  const sanitizeLineForAge = (text) => {
+    const src = String(text || "");
+    const age = sanitizeAgeGui();
+    if (age === null || age >= 18) return src;
+    const censored = censorProfanityGui(src, age);
+    if (censored === src && !PROFANITY_GUI.test(src) && !ADULT_GUI_RE.test(src)) return src;
+    const clean = censored
+      .replace(/;\s*[^;]*(?:(?<![\p{L}])мат(?![\p{L}])|матерится|матершинниц|ругательств[\p{L}]*|нецензурн[\p{L}]*)[^;]*(?:;|$)/giu, " ")
+      .replace(/—\s*[^—;]*(?:(?<![\p{L}])мат(?![\p{L}])|матерится|матершинниц|ругательств[\p{L}]*|нецензурн[\p{L}]*)[^—;]*(?:—|;|$)/giu, " ");
+    return clean
+      .split(/(?:[.!?]\s+|\n+)/)
+      .map((part) => part.replace(/^[\s,;:]+|[\s,;:]+$/g, "").trim())
+      .filter(Boolean)
+      .filter((part) => !PROFANITY_GUI.test(part) && !ADULT_GUI_RE.test(part))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+  };
 
   // Размер персонажа: высота картинки и отступ панели над ним.
   // charHeight — высота «эталонного» спрайта в 336 px. Если спрайт выше
@@ -2894,10 +3163,10 @@ function createView(ctx) {
     if (!data) return;
     if (data.mode) speechMode = data.mode;
     if (data.keepAlive !== undefined) keepAlive = Boolean(data.keepAlive);
-    if (data.muted !== undefined) {
-      mutedState = Boolean(data.muted);
-      paintMute();
-    }
+    if (AUDIO_MODES.includes(data.audioMode)) audioMode = data.audioMode;
+    else if (data.muted !== undefined) audioMode = data.muted ? "off" : "on";
+    if (data.focused !== undefined) windowFocusedFlag = Boolean(data.focused);
+    paintMute();
     const rs = data.reason;
     if (rs && typeof rs === "object") {
       reasonState = {
@@ -2976,7 +3245,7 @@ function createView(ctx) {
   // voiceId — чей голос: при смене персонажа voice ещё старый (apply ждёт
   // конца анимации), поэтому реплику озвучиваем голосом того, на кого уходим.
   function playClip(item, text = "", voiceId, rawVoice = false) {
-    const line = text || (item && item.text) || "";
+    const line = sanitizeLineForAge(text || (item && item.text) || "");
     if (!item || !line) return 0;
     // Звук выключен — клика не слышно, но текст реплики уходит в пузырь
     // (если пузырь вообще разрешён настройкой).
@@ -3015,7 +3284,7 @@ function createView(ctx) {
   // пузыре. Настройки пузыря («не показывать» / «только при mute» / «всегда»)
   // решают, появится он или нет.
   const showLineOnly = (text) => {
-    const clean = String(text || "").trim();
+    const clean = sanitizeLineForAge(String(text || "").trim());
     if (!clean) return false;
     bubbleKind = "answer";
     bubbleThinking = false;
@@ -3061,7 +3330,7 @@ function createView(ctx) {
     saveLocal(currentSid, next);
     if (currentSid) bridge("/voice", voicePayload(currentSid, next)).catch(() => {});
     if (voiceLang() === "en") {
-      const text = tf(pickClip(EN_SUMMON), { name: charName(next) });
+      const text = sanitizeLineForAge(tf(pickClip(EN_SUMMON), { name: charName(next) }));
       if (text) {
         if (mutedState) showLineOnly(text);
         else bridge("/say", { text, sid: currentSid, voice: charVoice(next), token: sayToken }).catch(() => {});
@@ -3202,8 +3471,10 @@ function createView(ctx) {
     try {
       localStorage.setItem(LANG_KEY, code);
     } catch (e) {}
-    gear.title = t("Настройки персонажа");
-    swapBtn.title = t("Следующий персонаж из пака");
+    gear.setAttribute("aria-label", t("Сменить настройки плагина"));
+    swapBtn.setAttribute("aria-label", t("Следующий персонаж из пака"));
+    refreshTip(gear);
+    refreshTip(swapBtn);
     bridge("/speech", { lang: code, sid: currentSid || "" }).catch(() => {});
     if (currentSid) {
       bridge("/voice", voicePayload(currentSid, voice)).catch(() => {});
@@ -3569,7 +3840,7 @@ function createView(ctx) {
       box.style.overscrollBehavior = "contain";
       hint("Все поля необязательны, кроме кадра покоя и хотя бы одного кадра разговора. ⊕ загружает кадр по одному; второй клик заменит его.", box);
 
-      // Поле с подсказкой:单行 input или многострочный textarea.
+      // Поле с подсказкой: однострочный input или многострочный textarea.
       const field = (key, label, desc, multi) => {
         const wrap = document.createElement("div");
         wrap.style.cssText = "margin:0 0 7px";
@@ -3696,6 +3967,24 @@ function createView(ctx) {
       uHint.style.cssText = "opacity:.5;font-size:10px;line-height:1.4;margin:3px 0 0 2px";
       box.appendChild(uHint);
 
+      // Дата рождения: по ней плагин считает возраст и поздравляет в день рождения.
+      const bInput = document.createElement("input");
+      bInput.type = "date";
+      bInput.max = new Date().toISOString().slice(0, 10);
+      bInput.value = userBirth;
+      bInput.placeholder = t("Дата рождения (необязательно)");
+      bInput.setAttribute("aria-label", t("Дата рождения (необязательно)"));
+      bInput.style.cssText =
+        "width:100%;box-sizing:border-box;font:inherit;font-size:12px;padding:5px 7px;margin-top:7px;" +
+        "border:1px solid rgba(255,255,255,.16);border-radius:7px;" +
+        "background:rgba(255,255,255,.05);color:inherit;outline:none";
+      box.appendChild(bInput);
+
+      const bHint = document.createElement("div");
+      bHint.textContent = t("Для возраста и поздравления в день рождения");
+      bHint.style.cssText = "opacity:.5;font-size:10px;line-height:1.4;margin:3px 0 0 2px";
+      box.appendChild(bHint);
+
       const gRow = document.createElement("div");
       gRow.style.cssText = "display:flex;gap:4px;margin-top:5px";
       box.appendChild(gRow);
@@ -3709,13 +3998,17 @@ function createView(ctx) {
       const genderRows = [];
       const refreshUser = () => {
         uInput.value = userName;
+        bInput.value = userBirth;
         for (const item of genderRows) item.row.setActive(item.value === userGender);
       };
       const saveUser = (patch) => {
         if (patch.name !== undefined) userName = String(patch.name).replace(/\s+/g, " ").trim().slice(0, 40);
         if (patch.gender !== undefined) userGender = patch.gender;
+        if (patch.birth !== undefined) userBirth = patch.birth;
+        if (patch.adult !== undefined) userAdult = !!patch.adult && userAge() !== null && userAge() >= 18;
         refreshUser();
-        bridge("/user", { name: userName, gender: userGender }).catch(() => {});
+        bridge("/user", { name: userName, gender: userGender, birth: userBirth, adult: userAdult }).catch(() => {});
+        paintAdult();
       };
       for (const [value, text] of GENDERS) {
         const row = vRow(text, userGender === value, () => saveUser({ gender: value }));
@@ -3735,13 +4028,17 @@ function createView(ctx) {
       uInput.addEventListener("keydown", (event) => {
         if (event.key === "Enter") uInput.blur();
       });
+      bInput.addEventListener("change", () => saveUser({ birth: bInput.value }));
       if (!userLoaded) {
         userLoaded = true;
         bridge("/user")
           .then((data) => {
             userName = (data && data.user && data.user.name) || "";
             userGender = (data && data.user && data.user.gender) || "";
+            userBirth = (data && data.user && data.user.birth) || "";
+            userAdult = !!(data && data.user && data.user.adult) && userAge() !== null && userAge() >= 18;
             refreshUser();
+            paintAdult();
           })
           .catch(() => {});
       }
@@ -5144,6 +5441,7 @@ function createView(ctx) {
     }
     // Настройки перекрывают пузырь — при открытой панели он скрыт.
     paintBubble();
+    hideTips();
     panel.style.display = panelOpen ? "block" : "none";
     gear.style.display = panelOpen ? "none" : "";
     gear.style.opacity = panelOpen ? "1" : "";
@@ -5151,9 +5449,13 @@ function createView(ctx) {
     swapBtn.style.opacity = panelOpen ? "1" : "";
     muteBtn.style.display = panelOpen ? "none" : "";
     muteBtn.style.opacity = panelOpen ? "1" : "";
+    const adultAge = userAge();
+    adultBtn.style.display = panelOpen || adultAge === null || adultAge < 18 ? "none" : "";
+    adultBtn.style.opacity = panelOpen ? "1" : "";
   };
   gear.onclick = (ev) => {
     ev.stopPropagation();
+    hideTips(); // настройки открываются — статичная подсказка не нужна
     togglePanel();
   };
   // Клик мимо панели и мимо персонажа закрывает настройки.
@@ -5167,14 +5469,23 @@ function createView(ctx) {
     gear.style.opacity = "1";
     swapBtn.style.opacity = "1";
     muteBtn.style.opacity = "1";
-    if (pluginOn()) powerBtn.style.opacity = "1";
+    adultBtn.style.opacity = "1";
+    if (pluginOn()) {
+      powerBtn.style.opacity = "1";
+      repeatBtn.style.opacity = "1";
+    }
   };
   box.onmouseleave = () => {
+    hideTips();
     if (!panelOpen) {
       gear.style.opacity = "0";
       swapBtn.style.opacity = "0";
       muteBtn.style.opacity = "0";
-      if (pluginOn()) powerBtn.style.opacity = "0";
+      adultBtn.style.opacity = "0";
+      if (pluginOn()) {
+        powerBtn.style.opacity = "0";
+        repeatBtn.style.opacity = "0";
+      }
     }
   };
   // Выключенный плагин прячет box, поэтому кнопка питания должна показываться
@@ -5184,6 +5495,14 @@ function createView(ctx) {
   };
   powerBtn.onmouseleave = () => {
     if (pluginOn()) powerBtn.style.opacity = "0";
+  };
+  // Повтор лежит рядом с питанием и ведёт себя так же по наведению.
+  repeatBtn.onmouseenter = () => {
+    if (pluginOn()) repeatBtn.style.opacity = "1";
+  };
+  repeatBtn.onmouseleave = () => {
+    hideTips();
+    if (pluginOn()) repeatBtn.style.opacity = "0";
   };
 
   // Персонаж показывается только в реальном чате: на Home и в черновике
@@ -5219,11 +5538,13 @@ function createView(ctx) {
   // Кнопка питания: когда плагин выключен, она единственная остаётся на экране.
   const paintPower = () => {
     const on = pluginOn();
-    powerBtn.title = t(on ? "Выключить плагин" : "Включить плагин");
+    powerBtn.setAttribute("aria-label", t(on ? "Выключить плагин" : "Включить плагин"));
+    refreshTip(powerBtn);
     powerBtn.style.opacity = on ? "0" : "1";
     powerBtn.style.color = on ? "#ddd" : "#ffc2b8";
     powerBtn.style.borderColor = on ? "rgba(255,255,255,.25)" : "rgba(255,120,100,.75)";
     powerBtn.style.background = on ? "rgba(20,20,24,.78)" : "rgba(70,20,20,.92)";
+    paintRepeat();
   };
   powerBtn.onclick = (ev) => {
     ev.stopPropagation();
@@ -5422,8 +5743,11 @@ function createView(ctx) {
     const hasLine = Boolean(bubbleText.textContent) && bubbleText.textContent !== "…";
     const mode = BUBBLE_MODES.includes(uiPrefs.bubble) ? uiPrefs.bubble : "mute";
     const want = mode === "always" ? true : mode === "mute" ? mutedState : false;
+    // Пузырь — только в активном окне. Неактивное окно текст не рисует,
+    // поэтому плагину не нужно и гнать туда перевод/сжатие (см. bubbleHidden).
     const show =
-      pluginOn() && !panelOpen && want && !bubbleDismissed && bubbleChannelOn() && (hasLine || bubbleThinking);
+      pluginOn() && !panelOpen && want && !bubbleDismissed && bubbleChannelOn() && windowFocusedFlag &&
+      (hasLine || bubbleThinking);
     bubble.style.display = show ? "block" : "none";
     // Кружочки вместо звука: только когда звук выключен.
     bubbleTail.style.display = show && mutedState ? "flex" : "none";
@@ -5602,7 +5926,7 @@ function createView(ctx) {
       box.style.animation = dozing ? "x2ai-breathe 4.2s ease-in-out infinite" : "x2ai-sleep 3.6s ease-in-out infinite";
       zzz.style.animation = dozing ? "x2ai-zzz 4.2s ease-out infinite" : "x2ai-zzz 2.6s ease-out infinite";
       zzz.style.opacity = "0";
-      root.title = `x2ai · ${charName(voice)} · ${t(dozing ? "дремлет" : "спит")}`;
+      root.setAttribute("aria-label", `x2ai · ${charName(voice)} · ${t(dozing ? "дремлет" : "спит")}`);
     } else if (next === "angry") {
       img.src = frame(voice, "wide");
       moodFrameShown = "wide";
@@ -5613,7 +5937,7 @@ function createView(ctx) {
       box.style.animation = "x2ai-rage .18s linear infinite";
       zzz.style.animation = "";
       zzz.style.opacity = "0";
-      root.title = `x2ai · ${charName(voice)} · ${t("злится")}`;
+      root.setAttribute("aria-label", `x2ai · ${charName(voice)} · ${t("злится")}`);
     } else {
       img.src = frame(voice, "closed");
       moodFrameShown = "closed";
@@ -5623,7 +5947,7 @@ function createView(ctx) {
       box.style.transform = "";
       zzz.style.animation = "";
       zzz.style.opacity = "0";
-      root.title = `x2ai · ${charName(voice)} · ${voice}`;
+      root.setAttribute("aria-label", `x2ai · ${charName(voice)} · ${voice}`);
     }
     return prev;
   };
@@ -8946,6 +9270,8 @@ function createView(ctx) {
     return fetch(BRIDGE_URL + route, init).then((r) => r.json());
   }
   bridgeReady = true;
+  projectsBridgeReady = true;
+  bridge("/project-settings", { projects }).catch(() => {});
   bridge("/speech", { lang: activeLang, sid: currentSid || "" }).catch(() => {});
   // Голоса и готовые характеры нужны раньше, чем откроют их блок: без них
   // в поле характера не подставить описание персонажа плейсхолдером.
@@ -9106,15 +9432,48 @@ function createView(ctx) {
     }
     // Мост мог подняться уже после первой попытки — добираем настройки здесь.
     if (!speechLoaded) loadSpeechOnce();
-    bridge(`/state?sid=${encodeURIComponent(currentSid || "")}`)
+    bridge(
+      `/state?sid=${encodeURIComponent(currentSid || "")}&focus=${
+        document.hasFocus() && !document.hidden ? "1" : "0"
+      }`,
+    )
       .then((state) => {
         if (!state) return;
+        // Дата рождения нужна сразу, а не только после открытия настроек:
+        // иначе кнопка 18+ не появлялась бы до первого захода в «Данные пользователя».
+        if (typeof state.birth === "string" && state.birth !== userBirth) {
+          userBirth = state.birth;
+          paintAdult();
+        }
         // mute держим синхронным с сервером: после перезагрузки окна иконка
         // должна показывать реальное состояние, а не «звук включён».
-        if (state.muted !== undefined && Boolean(state.muted) !== mutedState) {
-          mutedState = Boolean(state.muted);
+        const serverMode = AUDIO_MODES.includes(state.audioMode)
+          ? state.audioMode
+          : state.muted === undefined
+            ? audioMode
+            : state.muted
+              ? "off"
+              : "on";
+        const serverFocus = state.focused === undefined ? windowFocusedFlag : Boolean(state.focused);
+        if (serverMode !== audioMode || serverFocus !== windowFocusedFlag) {
+          const wasMuted = mutedState;
+          audioMode = serverMode;
+          windowFocusedFlag = serverFocus;
           paintMute();
+          if (mutedState && !wasMuted) stopAll();
           repaintBubble();
+        }
+        // «18+» и кнопка повтора приходят из /state; флаг ребёнка сервер
+        // всё равно принудительно вернёт false.
+        const serverAdult = state.adult === undefined ? userAdult : Boolean(state.adult);
+        if (serverAdult !== userAdult) {
+          userAdult = serverAdult;
+          paintAdult();
+        }
+        const serverHasLast = state.hasLast === undefined ? lastMessageAvailable : Boolean(state.hasLast);
+        if (serverHasLast !== lastMessageAvailable) {
+          lastMessageAvailable = serverHasLast;
+          paintRepeat();
         }
         if (state.modelDisabled !== undefined) {
           const off = Boolean(state.modelDisabled);
@@ -9213,7 +9572,12 @@ function createView(ctx) {
           const at = Number(sub.at) || 0;
           const elapsed = at ? Math.max(0, Date.now() - at * 1000) : 0;
           const total = Number(sub.ms) > 0 ? Number(sub.ms) + elapsed : 9000;
-          if (!subActive || at !== subAt || subRawVoice !== sub.voice) {
+          const charKey = String(sub.char || "");
+          const charPriority = Boolean(sub.charPriority);
+          if (!subActive || at !== subAt || subRawVoice !== sub.voice ||
+              subChar !== charKey || subCharPriority !== charPriority) {
+            subChar = charKey;
+            subCharPriority = charPriority;
             subAt = at;
             const line = bubbleLine(sub.text || "");
             if (line) {
@@ -9222,7 +9586,7 @@ function createView(ctx) {
               bubbleKind = bubbleThinking ? "reason" : "answer";
               paintBubble();
             }
-            showSub(sub.voice, total, sub.text || "", elapsed);
+            showSub(sub.voice, total, sub.text || "", elapsed, charKey, charPriority);
           }
           } catch (e) {}
         } else if (state.speaking && mine) {
@@ -9379,7 +9743,7 @@ function createView(ctx) {
     stopAll();
     if (!wasSpeaking) {
       if (voiceLang() === "en") {
-        const text = pickClip(EN_CLICKS);
+        const text = sanitizeLineForAge(pickClip(EN_CLICKS));
         if (text) {
           if (mutedState) {
             showLineOnly(text);
@@ -9669,7 +10033,7 @@ function createView(ctx) {
     if (tag === "input" || tag === "textarea") return;
     const key = String(ev.key || "").toLowerCase();
     const actions = {
-      m: () => setMuted(!mutedState),
+      m: () => cycleAudio(),
       s: () => stopAll(),
       a: () => togglePanel(),
     };
@@ -9678,6 +10042,23 @@ function createView(ctx) {
     actions[key]();
   };
   document.addEventListener("keydown", onHotkey, true);
+
+  // Фокус ОС: режим «active» звучит, только пока это окно/вкладка в фокусе.
+  const onFocusChange = () => {
+    if (!bridgeReady || !currentSid) return;
+    const now = Boolean(document.hasFocus() && !document.hidden);
+    if (now !== windowFocusedFlag) {
+      const wasMuted = mutedState;
+      windowFocusedFlag = now;
+      paintMute();
+      if (mutedState && !wasMuted) stopAll();
+      repaintBubble();
+    }
+    bridge("/speech", { focus: now, sid: currentSid }).catch(() => {});
+  };
+  window.addEventListener("focus", onFocusChange);
+  window.addEventListener("blur", onFocusChange);
+  document.addEventListener("visibilitychange", onFocusChange);
 
   // Единая уборка: таймеры, опросы, подписка и слушатели документа.
   const teardown = () => {
@@ -9697,6 +10078,10 @@ function createView(ctx) {
     if (bubbleHideTimer) clearTimeout(bubbleHideTimer);
     document.removeEventListener("mousedown", onDocDown, true);
     document.removeEventListener("keydown", onHotkey, true);
+    window.removeEventListener("focus", onFocusChange);
+    window.removeEventListener("blur", onFocusChange);
+    document.removeEventListener("visibilitychange", onFocusChange);
+    hideTips();
     if (typeof unsub === "function") {
       try {
         unsub();
@@ -9717,9 +10102,9 @@ module.exports = Plugin.define({
       at: "window.bottom",
       order: 1,
       render: () => {
-        const el = createView(ctx);
-        el.title = "x2ai · Аня · ru_f1";
-        return el;
+        // Нативный title у контейнера давал системный тултип при наведении
+        // на персонажа — он не нужен: подсказки есть только у кнопок.
+        return createView(ctx);
       },
     });
   },
