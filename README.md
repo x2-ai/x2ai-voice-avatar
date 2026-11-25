@@ -381,26 +381,16 @@ python3 tools/smoke.py
 
 ### Субагенты и проекты
 
-Если у проекта субагента найден пак, спрайт берётся из него и имеет
-приоритет над голосом; иначе спрайт выбирается по голосу, как в основном окне.
-Плагин узнаёт агента и каталог сессии из событий `session.created` /
-`session.updated` и хранит их в
-`~/.config/opencode/x2ai-session-meta.json`. Явная привязка агента к проекту
-лежит в `~/.config/opencode/x2ai-agent-projects.json`:
-
-```json
-{
-  "x2ai-image-gen": "/Users/sergejlitvinenko/Documents/ГРАФИКА"
-}
-```
-
-Значение — абсолютный путь, `~/путь`, имя каталога в `~/Documents` или объект
-`{"dir": "...", "pack": "..."}`. Так `/img` получает пак ГРАФИКИ без
-хардкода в команде. Если привязки нет, берётся каталог самой сессии (или
-родителя), а пак и включённые персонажи — из настроек проектов окна, которые
-окно присылает в `POST /project-settings`. Выбор персонажа устойчив для сессии
-(`~/.config/opencode/x2ai-subagent-chars.json`); без проектного пака спрайт
-ведёт себя как раньше — по голосу, с запасным ключом персонажа окна.
+Если у проекта субагента найден пак, спрайт и голос берутся из него и имеют
+приоритет над голосом по умолчанию; иначе спрайт выбирается по голосу, как в
+основном окне. Плагин узнаёт каталог сессии из событий `session.created` /
+`session.updated` и хранит его в
+`~/.config/opencode/x2ai-session-meta.json`. Все агенты работают одинаково:
+исключений по имени агента (в том числе для `/img`) нет — проект берётся из
+каталога самой сессии или родителя. Пак и включённые персонажи присылаются из
+настроек проектов окна в `POST /project-settings`. Выбор персонажа устойчив для
+сессии (`~/.config/opencode/x2ai-subagent-chars.json`); без проектного пака
+спрайт ведёт себя как раньше — по голосу, с запасным ключом персонажа окна.
 
 ### Правила рода и имени
 
@@ -823,25 +813,15 @@ The server plugin runs an HTTP bridge on `127.0.0.1:47821` (override with
 
 ### Subagents and projects
 
-If the subagent's project has a pack, its sprite comes from that pack and takes
-priority over the voice; otherwise the sprite is chosen by voice, as in the main
-window. The plugin learns the agent and session directory from
-`session.created` / `session.updated` and keeps them in
-`~/.config/opencode/x2ai-session-meta.json`. Explicit agent bindings live in
-`~/.config/opencode/x2ai-agent-projects.json`:
-
-```json
-{
-  "x2ai-image-gen": "/Users/sergejlitvinenko/Documents/ГРАФИКА"
-}
-```
-
-A binding can be an absolute path, `~/path`, a directory name under `~/Documents`,
-or an object `{"dir": "...", "pack": "..."}`. This lets `/img` get the ГРАФИКА
-pack without a hardcode in the command. With no binding, the session (or parent)
-directory is used, and the pack plus enabled characters come from the window's
-project settings sent through `POST /project-settings`. The character is sticky
-per session (`~/.config/opencode/x2ai-subagent-chars.json`).
+If the subagent's project has a pack, its sprite and voice come from that pack
+and take priority over the default voice; otherwise the sprite is chosen by
+voice, as in the main window. The plugin learns the session directory from
+`session.created` / `session.updated` and keeps it in
+`~/.config/opencode/x2ai-session-meta.json`. All agents behave the same way —
+there are no per-agent exceptions, including `/img`: the project is taken from
+the session's (or parent's) directory. The pack and enabled characters come from
+the window's project settings sent through `POST /project-settings`. The
+character is sticky per session (`~/.config/opencode/x2ai-subagent-chars.json`).
 
 ### Gender and name rules
 

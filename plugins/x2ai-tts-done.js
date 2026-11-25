@@ -743,9 +743,6 @@ function immediateHostOf(sid) {
 // несут agent и location.directory — по ним решаем, к какому проекту привязан
 // вызванный агент (и какой пак спрайтов ему положен).
 const SESSION_META_FILE = `${process.env.HOME}/.config/opencode/x2ai-session-meta.json`;
-// Явная привязка агента к проекту: {"x2ai-image-gen": "/Users/.../ГРАФИКА"}.
-// Пустая/отсутствующая запись = агент «по умолчанию» (проект самого чата).
-const AGENT_PROJECTS_FILE = `${process.env.HOME}/.config/opencode/x2ai-agent-projects.json`;
 // Настройки проектов из окна (пак + включённые персонажи) присылаются в
 // POST /project-settings. Без них проектный пак выбрать нечем.
 const PROJECT_PACKS_FILE = `${process.env.HOME}/.config/opencode/x2ai-project-packs.json`;
@@ -784,44 +781,13 @@ function learnSessionMeta(cid, info) {
   } catch (e) {}
 }
 
-// Значение привязки: абсолютный путь, ~/путь, имя каталога в ~/Documents или
-// объект {dir, pack}. Возвращаем каталог проекта и явный пак (если задан).
-function resolveProjectSpec(spec) {
-  const raw = String((spec && typeof spec === "object" ? spec.dir : spec) || "").trim();
-  const pack = spec && typeof spec === "object" ? String(spec.pack || "") : "";
-  if (!raw) return { dir: "", pack };
-  if (raw.startsWith("~")) {
-    return { dir: path.resolve(os.homedir(), raw.slice(1).replace(/^[/\\]/, "")), pack };
-  }
-  if (path.isAbsolute(raw)) return { dir: raw, pack };
-  const docs = path.join(os.homedir(), "Documents");
-  const direct = path.join(docs, raw);
-  if (fs.existsSync(direct)) return { dir: direct, pack };
-  try {
-    for (const name of fs.readdirSync(docs)) {
-      if (name.toLowerCase() === raw.toLowerCase()) {
-        const hit = path.join(docs, name);
-        if (fs.statSync(hit).isDirectory()) return { dir: hit, pack };
-      }
-    }
-  } catch (e) {}
-  return { dir: "", pack };
-}
-
-// Проект suбагента: сначала явная привязка его agent, потом каталог сессии,
-// потом каталог родителя. Для /img это даёт ГРАФИКА без хардкода в команде.
+// Проект субагента — каталог его сессии, либо каталог родителя. Все агенты,
+// включая /img, работают одинаково: никаких исключений по имени агента.
 function subProjectFor(sid, ihost) {
   const meta = readJsonCached(SESSION_META_FILE) || {};
   const own = meta[String(sid || "")] || {};
   const up = meta[String(ihost || "")] || {};
-  const bindings = readJsonCached(AGENT_PROJECTS_FILE) || {};
-  const agent = String(own.agent || "");
-  let bound = { dir: "", pack: "" };
-  if (agent && Object.prototype.hasOwnProperty.call(bindings, agent)) {
-    bound = resolveProjectSpec(bindings[agent]);
-  }
-  const dir = bound.dir || String(own.dir || up.dir || "");
-  return { dir, pack: bound.pack, agent };
+  return { dir: String(own.dir || up.dir || ""), pack: "" };
 }
 
 function hashString(s) {
@@ -1991,6 +1957,18 @@ function speakTera(text, sid, forced, emotion, kind, styleOverride) {
     // Язык озвучки — кнопка EN/RU в панели, по тексту он больше не угадывается.
     const lang = voiceLang();
     let voice = forced || teraVoice(sid);
+    // Субагент с персонажем проекта говорит его голосом: спрайт и звук
+    // должны соответствовать одному персонажу. Голос берём из chars.json
+    // по ключу, который уже подобран в subCharFor() (приоритет проекта).
+    const shost = hostOf(sid);
+    const isSub = Boolean(shost && shost !== sid);
+    const ihost = isSub ? immediateHostOf(sid) || shost : "";
+    const subChar = isSub ? subCharFor(sid, ihost) : null;
+    if (subChar && subChar.priority) {
+      const rec = charsMap()[subChar.char];
+      const charVoice = rec && String(rec.voice || "").replace(/^px_/, "");
+      if (charVoice) voice = charVoice;
+    }
     // Окно присылает id пака (px_fx_ghost), а движок знает только базовый
     // голос. Без снятия префикса TERA_EXIT 1 и тишина.
     voice = String(voice || "").replace(/^px_/, "");
@@ -2011,18 +1989,15 @@ function speakTera(text, sid, forced, emotion, kind, styleOverride) {
     if (sid) env.X2AI_TTS_SID = sid;
     // Субагент: сервер пишет отдельный канал спрайта при старте проигрывания.
     // Плагин знает окно-хозяина и голос; оценку по тексту больше не делаем.
-    const shost = hostOf(sid);
-    if (shost && shost !== sid) {
+    if (isSub) {
       env.X2AI_TTS_SUB = "1";
       // Спрайт показываем в чате непосредственного родителя; для обычного
       // субагента он совпадает с корневым окном. Звук/настройки — от корня.
-      const ihost = immediateHostOf(sid) || shost;
       env.X2AI_TTS_SUB_HOST = ihost;
       env.X2AI_TTS_SUB_VOICE = String(voice || effectiveVoice(sid)).replace(/^px_/, "");
       // Голос fx_cat — это пресет движка, а не ключ спрайта: в PACK_INDEX его
       // нет, и окно рисовало бы прозрачный кадр. Дополнительно несём ключ
       // персонажа окна-хоста — по нему спрайт находится однозначно.
-      const subChar = subCharFor(sid, ihost);
       env.X2AI_TTS_SUB_CHAR = subChar.char;
       env.X2AI_TTS_SUB_CHAR_PRIORITY = subChar.priority ? "1" : "0";
       // Режим звука и фокус окна-хоста едут вместе с субагентом: сервер
