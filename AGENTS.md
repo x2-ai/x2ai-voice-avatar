@@ -327,3 +327,10 @@ python3 tools/smoke.py                                       # ждём «Всё
      показывает пузырь и при включённом звуке озвучивает тем же голосом —
      без LLM и без токенов основного агента. Занятость проверяется по
      STATE, как в `/say`.
+ 38. `saveLocal(sid, value)` обязан обновлять и `localMap[sid]` в памяти,
+     а не только localStorage: `resolveVoice()`/`applyForSession()` берут оба источника,
+     и при событии `session.execution.succeeded` → `onSpeak()` →
+     `applyForSession()` устаревший `localMap` откатывал спрайт к изначальному
+     персонажу и перезаписывал серверный `x2ai-voices.json` старым голосом.
+     `adopt()` перечитывает `localMap` из localStorage только при смене
+     `state.voices/charVoices` — на события озвучки это не гарантировано.

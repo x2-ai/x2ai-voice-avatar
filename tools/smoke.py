@@ -144,6 +144,8 @@ def check_bundle_markers() -> None:
         "session.id !== lastSid",
         "apply(resolveVoice(session.id), true)",
         "apply(resolveVoice(currentSid), true)",
+        # Выбранная кнопкой «⇄» персонаж не должен откатываться при озвучке
+        "localMap[sid] = value;",
         # Кнопки «18+» и повтора последнего сообщения
         "adultBtn", "adultTipText", "paintAdult", "sanitizeAgeGui",
         "adultSlash", "transform:rotate(45deg)", "background:#ff4d4f",

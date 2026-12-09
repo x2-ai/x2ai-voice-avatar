@@ -9201,6 +9201,9 @@ function createView(ctx) {
   };
   const saveLocal = (sid, value) => {
     if (!sid) return;
+    // Память тоже обновляем: без этого onSpeak/applyForSession читают старый
+    // выбор и при озвучке откатывают персонажа, выбранного кнопкой «⇄».
+    localMap[sid] = value;
     try {
       const map = loadLocal();
       map[sid] = value;
