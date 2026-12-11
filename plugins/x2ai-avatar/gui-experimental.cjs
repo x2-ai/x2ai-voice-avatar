@@ -3270,6 +3270,13 @@ function createView(ctx) {
     const ask = () =>
       postSay()
         .then((res) => {
+          if (res && res.ok) {
+            // STATE от движка появляется не сразу: опрос раз в 800 мс тянул
+            // артикуляцию. Два ранних опроса ловят старт звука без лишнего ждания.
+            setTimeout(() => pollBridge(), 120);
+            setTimeout(() => pollBridge(), 320);
+            return;
+          }
           const wait = Number(res && res.wait) || 0;
           if (res && res.ok === false && res.reason === "busy" && wait > 0) {
             setTimeout(() => {
@@ -9741,31 +9748,29 @@ function createView(ctx) {
     stopSynth();
     stopSpeaking();
     bumpSayToken();
-    bridge("/stop", { sid: currentSid, token: sayToken }).catch(() => {});
+    // Возвращаем promise: реплика по клику шлётся только после того, как сервер
+    // гасит STATE — иначе /say видит ещё не очищенный busy и ждёт до 5 с.
+    return bridge("/stop", { sid: currentSid, token: sayToken }).catch(() => {});
   };
 
   const onCharClick = (event) => {
     // Реплика — только по самому персонажу. Настройки и пузырь живут в этом
     // же контейнере, и раньше отпускание ползунка звучало как клик по нему.
     if (event && event.target !== img && event.target !== box) return;
-    // Пока персонаж говорит, клик его замолкает; в тишине — просто реплика.
-    const wasSpeaking = speaking;
-    stopAll();
-    if (!wasSpeaking) {
+    const stopped = stopAll();
+    // Клик во время речи — это не только стоп: всё равно отвечаем репликой.
+    // Раньше wasSpeaking запрещал её, и казалось, что клик не сработал.
+    const reply = () => {
       if (voiceLang() === "en") {
-        const text = sanitizeLineForAge(pickClip(EN_CLICKS));
-        if (text) {
-          if (mutedState) {
-            showLineOnly(text);
-            return;
-          }
-          bridge("/say", { text, sid: currentSid, voice: charVoice(voice), token: sayToken }).catch(() => {});
-        }
+        const text = pickClip(EN_CLICKS);
+        if (text) playClip({ text }, text);
         return;
       }
       const clip = pickClip(CLICKS[packKey(voice)] || CLICKS[clipVoice(voice)] || CLICKS.ru_f1);
       playClip(clip, clip && clip.text);
-    }
+    };
+    // /stop гасит STATE синхронно; дожидаемся его, чтобы /say не ушёл в busy.
+    Promise.resolve(stopped).then(reply);
   };
   // Слушаем и контейнер, и сам спрайт: если поверх картинки окажется слой
   // эффектов, клик всё равно должен звучать.

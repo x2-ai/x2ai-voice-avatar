@@ -66,7 +66,10 @@ def check_bundle_markers() -> None:
         "const MILD_WORDS_GUI =",
         "const censorProfanityGui =",
         "sanitizeLineForAge(text ||",
-        "sanitizeLineForAge(pickClip(EN_CLICKS))",
+        # Клик по персонажу: отвечаем даже во время речи, без busy-задержки
+        "const stopped = stopAll();",
+        "Promise.resolve(stopped).then(reply);",
+        "setTimeout(() => pollBridge(), 120);",
         "Настройка персонажей",
         "Дополнительно",
         "Нужно выбрать вспомогательную модель",
@@ -327,6 +330,9 @@ def check_tts_markers() -> None:
         "X2AI_TTS_AUDIO_MODE",
         "X2AI_TTS_FOCUSED",
         "function clearSubState",
+        # Клик по персонажу: /stop гасит STATE синхронно, /say не ждёт busy
+        "STATE гасим синхронно",
+        "jsonCache.delete(stateFile);",
     ]
     for marker in markers:
         if marker in text:

@@ -2355,6 +2355,20 @@ function startBridge(ctx) {
 
   const stopTts = (sid) => {
     clearSubState(sid || "");
+    // STATE гасим синхронно, не дожидаясь ответа сокета: иначе следующий
+    // /say (реплика по клику) видит ещё не очищенный busy и ждёт до 5 с.
+    // То же правило, что и в server.py: стоп чужого чата не трогает артикуляцию.
+    try {
+      const cur = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      const curSid = cur && cur.sid;
+      if (!sid || !curSid || curSid === sid) {
+        fs.writeFileSync(
+          stateFile,
+          JSON.stringify({ speaking: false, ms: 0, at: 0, sid: "" }),
+        );
+        jsonCache.delete(stateFile);
+      }
+    } catch (e) {}
     try {
       const net = require("node:net");
       const socket = net.createConnection("/tmp/x2ai-teratts.sock");
