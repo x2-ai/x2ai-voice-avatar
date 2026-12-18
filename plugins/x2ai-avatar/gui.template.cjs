@@ -453,7 +453,7 @@ function voiceFor(sid) {
 }
 
 // Паки: только собственные арты. Отсутствующий персонаж ищется по всем пакам.
-const PACK_NAMES = { pixel: "16Bit - Аниме", bit16: "16Bit - Кодеры", bit16night: "16Bit - Ночная смена", bit16ninety: "16Bit - Девяностые", userpack: "Пользовательские", [ALL_PACK]: "Все доступные" };
+const PACK_NAMES = { pixel: "16Bit - Аниме", bit16: "16Bit - Кодеры", bit16night: "16Bit - Ночная смена", bit16ninety: "16Bit - Девяностые", tusechka: "Тусечка", userpack: "Пользовательские", [ALL_PACK]: "Все доступные" };
 const PACK_KEY = "x2ai-avatar:pack";
 
 let activePack = "pixel";

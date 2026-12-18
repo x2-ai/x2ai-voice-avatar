@@ -37,7 +37,7 @@ PACKS = ROOT / "packs"
 OUT = ROOT / "plugins" / "x2ai-avatar" / "sprites.json"
 PKG = ROOT / "plugins" / "x2ai-avatar" / "packs"
 # Паки с пиксельными персонажами: их id живут с префиксом px_.
-PX_PACKS = {"pixel", "bit16", "bit16night", "bit16ninety"}
+PX_PACKS = {"pixel", "bit16", "bit16night", "bit16ninety", "tusechka"}
 CLOSED = "closed"
 TALK_STATES = ["half", "open", "round", "wide"]
 OPTIONAL_STATES = ["blink", "idle2"]

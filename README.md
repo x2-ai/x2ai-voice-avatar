@@ -168,7 +168,7 @@ cp -r plugins/x2ai-avatar ~/.config/opencode/plugins/
 ### Паки персонажей
 
 Кадры, имена, характеры, реплики и голоса описаны **данными**, а не кодом:
-у каждого пака есть `packs/<pack>/characters.json`. Встроенных паков четыре:
+у каждого пака есть `packs/<pack>/characters.json`. Встроенных паков пять:
 
 | папка | название | персонажей |
 | --- | --- | --- |
@@ -176,8 +176,9 @@ cp -r plugins/x2ai-avatar ~/.config/opencode/plugins/
 | `packs/bit16night/` | 16Bit — Ночная смена | 5 |
 | `packs/bit16ninety/` | 16Bit — Девяностые | 9 |
 | `packs/pixel/` | 16Bit — Аниме | 10 |
+| `packs/tusechka/` | Тусечка | 3 |
 
-Итого **28 персонажей**. В «Настройка персонажей» можно выбрать пак, либо
+Итого **31 персонаж**. В «Настройка персонажей» можно выбрать пак, либо
 виртуальный пункт «Все доступные» — он показывает персонажей всех паков сразу,
 но хранит галочки и настройки отдельно.
 
@@ -300,7 +301,7 @@ python3 tools/make_voice.py --mix "ru_f1:0.6,x2ai_programmer:0.4" \
    откат, ничего не ломается.
 
 Ограничения установки: имя пака — латиница/цифры/`-`/`_` (встроенные имена
-`bit16`, `bit16night`, `bit16ninety`, `pixel` занять нельзя), не более 600
+`bit16`, `bit16night`, `bit16ninety`, `pixel`, `tusechka` занять нельзя), не более 600
 файлов и 30 МБ, только `.png` / `.jpg` / `.jpeg` / `.webp` / `.json`, пути без
 `..`. Пак без `closed` или без единого кадра разговора отклоняется.
 
@@ -446,7 +447,7 @@ python3 tools/smoke.py
 **A voiced character in the OpenCode Desktop window.**
 
 Local text-to-speech for the agent's replies and a pixel character in the
-bottom-left corner. The repository ships **4 packs with 28 characters** — all
+bottom-left corner. The repository ships **5 packs with 31 characters** — all
 sprites, voices and texts are our own. The character matches the current chat's
 voice: it talks, moves its mouth exactly while the wav plays, blinks in silence
 and answers with a short line on click.
@@ -467,7 +468,7 @@ Everything runs offline: synthesis is TeraTTSv2 (ONNX, CPU), no cloud, no torch.
   language. English text is never read with Russian phonetics and vice versa.
 - Two UI and speech languages: **RU / EN**. The engine understands only `<ru>`
   and `<en>`.
-- **4 packs, 28 characters**; checkboxes control who is available for new chats
+- **5 packs, 31 characters**; checkboxes control who is available for new chats
   and for the switch button. Packs load lazily, so the window starts faster.
 - **Custom packs**: the «Add pack» button accepts a folder with sprites and a
   character description, validates it, builds it and reloads the window. See
@@ -603,7 +604,7 @@ Settings are per-character and stored in `localStorage`
 ### Character packs
 
 Sprites, names, personas, lines and voices are **data**, not code: every pack has
-`packs/<pack>/characters.json`. Four packs ship with the project:
+`packs/<pack>/characters.json`. Five packs ship with the project:
 
 | folder | name | characters |
 | --- | --- | --- |
@@ -611,8 +612,9 @@ Sprites, names, personas, lines and voices are **data**, not code: every pack ha
 | `packs/bit16night/` | 16Bit — Night Shift | 5 |
 | `packs/bit16ninety/` | 16Bit — Nineties | 9 |
 | `packs/pixel/` | 16Bit — Anime | 10 |
+| `packs/tusechka/` | Tusya | 3 |
 
-**28 characters** total. In «Characters» you can pick a pack or the virtual
+**31 characters** total. In «Characters» you can pick a pack or the virtual
 «All available» entry — it shows every character from every pack at once but
 keeps its own checkboxes and settings.
 
@@ -737,7 +739,7 @@ is missing, a base voice is chosen by gender.
    everything is rolled back.
 
 Install limits: pack name is latin/digits/`-`/`_` (built-in names `bit16`,
-`bit16night`, `bit16ninety`, `pixel` are reserved), at most 600 files and 30 MB,
+`bit16night`, `bit16ninety`, `pixel`, `tusechka` are reserved), at most 600 files and 30 MB,
 only `.png` / `.jpg` / `.jpeg` / `.webp` / `.json`, no `..` in paths. A pack
 without `closed` or without a single talking frame is rejected.
 

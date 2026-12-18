@@ -2591,7 +2591,7 @@ function startBridge(ctx) {
           }
           const name = String(payload.name || "").toLowerCase()
             .replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-          if (!name || ["anime", "pixel", "bit16", "bit16night", "bit16ninety", "userpack"].includes(name)) {
+          if (!name || ["anime", "pixel", "bit16", "bit16night", "bit16ninety", "tusechka", "userpack"].includes(name)) {
             send(res, 200, { ok: false, error: "недопустимое имя пака" });
             return;
           }
