@@ -1,0 +1,10 @@
+#:schema ../../plugin.schema.json
+id = "x2ai-avatar"
+name = "x2ai avatar"
+version = "2.0.0"
+contract = "1.15"
+description = "Pixel avatar with speech, reactions, character packs and settings"
+capabilities = ["embeds", "network"]
+
+[[stores]]
+name = "x2ai-avatar-local-storage"

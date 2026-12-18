@@ -111,7 +111,9 @@ cp plugins/x2ai-tts-done.js ~/.config/opencode/plugins/
 cp -r plugins/x2ai-avatar ~/.config/opencode/plugins/
 ```
 
-`plugins/x2ai-avatar/gui-experimental.cjs` уже собран и лежит в репозитории.
+Окно работает как Psychoscript-плагин OpenCode Rune 2.6+ (`plugin.toml`,
+`package.json`, `init.js`) и запускает прежний DOM-GUI в изолированном embed.
+`gui-experimental.cjs` и `embed-bundle.js` уже собраны и лежат в репозитории.
 Если меняли шаблон, кадры, `characters.json` или реплики — пересоберите
 (см. [«Сборка»](#сборка)).
 
@@ -128,7 +130,7 @@ cp -r plugins/x2ai-avatar ~/.config/opencode/plugins/
 }
 ```
 
-Перезапустите окно. Персонаж появится слева внизу.
+Перезапустите окно (или Settings › Extensions › Plugins → Reload). Персонаж появится слева внизу.
 
 ### Первые шаги
 
@@ -308,12 +310,12 @@ python3 tools/make_voice.py --mix "ru_f1:0.6,x2ai_programmer:0.4" \
 cp -R mypack packs/
 python3 tools/pack_sprites.py
 python3 tools/build.py
-cp plugins/x2ai-avatar/gui-experimental.cjs ~/.config/opencode/plugins/x2ai-avatar/
+cp plugins/x2ai-avatar/{gui-experimental.cjs,embed-bundle.js,init.js,plugin.toml,package.json} ~/.config/opencode/plugins/x2ai-avatar/
 cp -R plugins/x2ai-avatar/packs ~/.config/opencode/plugins/x2ai-avatar/
 python3 tools/smoke.py
 ```
 
-Затем **Cmd+R** в окне. Повторная установка пака с тем же именем заменяет его,
+Затем **Cmd+R** в окне (если менялся `init.js`/`plugin.toml`/`embed-bundle.js` — Reload плагина в Settings › Extensions › Plugins). Повторная установка пака с тем же именем заменяет его,
 старая версия остаётся в `packs/<name>.bak-<время>/`.
 
 Внешние паки можно также положить в
@@ -335,7 +337,7 @@ python3 tools/smoke.py
 
 ```sh
 python3 tools/pack_sprites.py   # паки → plugins/x2ai-avatar/packs/*.json, index.json, characters.json
-python3 tools/build.py          # gui.template.cjs → gui-experimental.cjs
+python3 tools/build.py          # gui.template.cjs → gui-experimental.cjs + embed-bundle.js
 python3 tools/make_preview.py   # docs/preview.png из текущих кадров (не обязательно)
 python3 tools/smoke.py          # сверка байтов репо и ~/.config
 ```
@@ -348,14 +350,16 @@ python3 tools/smoke.py          # сверка байтов репо и ~/.confi
 Деплой после правок:
 
 ```sh
-cp plugins/x2ai-avatar/gui-experimental.cjs ~/.config/opencode/plugins/x2ai-avatar/
+cp plugins/x2ai-avatar/{gui-experimental.cjs,embed-bundle.js,init.js,plugin.toml,package.json} ~/.config/opencode/plugins/x2ai-avatar/
 cp -R plugins/x2ai-avatar/packs ~/.config/opencode/plugins/x2ai-avatar/
 cp plugins/x2ai-tts-done.js ~/.config/opencode/plugins/
 python3 tools/smoke.py
 ```
 
-`smoke.py` ничего не копирует — только сверяет байты. GUI подхватывается после
-**Cmd+R**, серверный плагин перезагружается сам на каждом шаге, TTS-сервер —
+`smoke.py` ничего не копирует — только сверяет байты. Окно-плагин Psychoscript
+подхватывается после Reload в Settings › Extensions › Plugins (или перезапуска
+окна); Cmd+R перезагружает только сам embed и нужен после правок шаблона.
+Серверный плагин перезагружается сам на каждом шаге, TTS-сервер —
 `pkill -x x2ai-voice`.
 
 ### Как окно узнаёт, что персонаж говорит
@@ -543,8 +547,11 @@ cp plugins/x2ai-tts-done.js ~/.config/opencode/plugins/
 cp -r plugins/x2ai-avatar ~/.config/opencode/plugins/
 ```
 
-`plugins/x2ai-avatar/gui-experimental.cjs` is already built. If you changed the
-template, sprites, `characters.json` or lines — rebuild (see [Build](#build)).
+The window is an OpenCode Rune 2.6+ Psychoscript plugin (`plugin.toml`,
+`package.json`, `init.js`) that runs the old DOM GUI inside an isolated embed.
+`gui-experimental.cjs` and `embed-bundle.js` are already built in the repo. If
+you changed the template, sprites, `characters.json` or lines — rebuild (see
+[Build](#build)).
 
 #### 4. Wire it up in the config
 
@@ -559,7 +566,7 @@ template, sprites, `characters.json` or lines — rebuild (see [Build](#build)).
 }
 ```
 
-Restart the window. The character appears bottom-left.
+Restart the window (or Settings › Extensions › Plugins → Reload). The character appears bottom-left.
 
 ### First steps
 
@@ -740,12 +747,12 @@ without `closed` or without a single talking frame is rejected.
 cp -R mypack packs/
 python3 tools/pack_sprites.py
 python3 tools/build.py
-cp plugins/x2ai-avatar/gui-experimental.cjs ~/.config/opencode/plugins/x2ai-avatar/
+cp plugins/x2ai-avatar/{gui-experimental.cjs,embed-bundle.js,init.js,plugin.toml,package.json} ~/.config/opencode/plugins/x2ai-avatar/
 cp -R plugins/x2ai-avatar/packs ~/.config/opencode/plugins/x2ai-avatar/
 python3 tools/smoke.py
 ```
 
-Then **Cmd+R** in the window. Reinstalling a pack with the same name replaces
+Then **Cmd+R** in the window (if `init.js`/`plugin.toml`/`embed-bundle.js` changed, Reload the plugin in Settings › Extensions › Plugins). Reinstalling a pack with the same name replaces
 it; the previous version is kept in `packs/<name>.bak-<timestamp>/`.
 
 External packs can also be placed at
@@ -767,7 +774,7 @@ with `tools/make_voice.py` is picked up without restarting the server.
 
 ```sh
 python3 tools/pack_sprites.py   # packs → plugins/x2ai-avatar/packs/*.json, index.json, characters.json
-python3 tools/build.py          # gui.template.cjs → gui-experimental.cjs
+python3 tools/build.py          # gui.template.cjs → gui-experimental.cjs + embed-bundle.js
 python3 tools/make_preview.py   # docs/preview.png from current frames (optional)
 python3 tools/smoke.py          # compare repo bytes with ~/.config
 ```
@@ -780,14 +787,16 @@ merge that data over the code tables — code remains a fallback.
 Deploy after edits:
 
 ```sh
-cp plugins/x2ai-avatar/gui-experimental.cjs ~/.config/opencode/plugins/x2ai-avatar/
+cp plugins/x2ai-avatar/{gui-experimental.cjs,embed-bundle.js,init.js,plugin.toml,package.json} ~/.config/opencode/plugins/x2ai-avatar/
 cp -R plugins/x2ai-avatar/packs ~/.config/opencode/plugins/x2ai-avatar/
 cp plugins/x2ai-tts-done.js ~/.config/opencode/plugins/
 python3 tools/smoke.py
 ```
 
-`smoke.py` copies nothing — it only compares bytes. The GUI needs **Cmd+R**,
-the server plugin reloads itself on every step, the TTS server is restarted with
+`smoke.py` copies nothing — it only compares bytes. The Psychoscript window
+plugin is picked up after Settings › Extensions › Plugins → Reload (or a window
+restart); Cmd+R only reloads the embed itself after template edits. The server
+plugin reloads itself on every step, the TTS server is restarted with
 `pkill -x x2ai-voice`.
 
 ### How the window knows the character is speaking

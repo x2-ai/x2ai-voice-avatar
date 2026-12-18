@@ -1,9 +1,17 @@
 #!/usr/bin/env node
 // Тест партитуры рта: те же функции, что уходят в gui-experimental.cjs.
 // Запуск: node tools/test_talk_plan.js
+const fs = require("node:fs");
 const path = require("node:path");
-const modulePath = path.join(__dirname, "..", "plugins", "x2ai-avatar", "talk-plan.js");
-const plan = require(modulePath)();
+// package.json плагина объявлен как ESM (Psychoscript), поэтому talk-plan.js
+// нельзя require-нуть напрямую — исполняем исходник как CommonJS-модуль.
+const src = fs.readFileSync(
+  path.join(__dirname, "..", "plugins", "x2ai-avatar", "talk-plan.js"),
+  "utf8",
+);
+const mod = { exports: {} };
+new Function("module", "exports", src)(mod, mod.exports);
+const plan = mod.exports();
 
 let failed = 0;
 const check = (name, ok, extra) => {

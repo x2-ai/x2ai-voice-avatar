@@ -9,7 +9,7 @@
 
 | Что | Исходник | Живая копия |
 | --- | --- | --- |
-| GUI | `plugins/x2ai-avatar/gui.template.cjs` → сборка `gui-experimental.cjs` | `~/.config/opencode/plugins/x2ai-avatar/` |
+| GUI | `plugins/x2ai-avatar/gui.template.cjs` → `gui-experimental.cjs` + `embed-bundle.js`; окно-хост Psychoscript — `init.js`, `plugin.toml`, `package.json` | `~/.config/opencode/plugins/x2ai-avatar/` |
 | Серверный плагин | `plugins/x2ai-tts-done.js` | `~/.config/opencode/plugins/` |
 | TTS-сервер | `x2ai-teratts/server.py` | `~/.config/opencode/x2ai-teratts/` |
 
@@ -20,7 +20,7 @@
 
 ```sh
 python3 tools/pack_sprites.py && python3 tools/build.py
-cp plugins/x2ai-avatar/gui-experimental.cjs ~/.config/opencode/plugins/x2ai-avatar/
+cp plugins/x2ai-avatar/{gui-experimental.cjs,embed-bundle.js,init.js,plugin.toml,package.json} ~/.config/opencode/plugins/x2ai-avatar/
 cp -R plugins/x2ai-avatar/packs ~/.config/opencode/plugins/x2ai-avatar/  # кадры паков
 cp plugins/x2ai-tts-done.js ~/.config/opencode/plugins/
 cp x2ai-teratts/server.py ~/.config/opencode/x2ai-teratts/   # если менялся сервер
@@ -30,8 +30,10 @@ python3 tools/smoke.py                                       # ждём «Всё
 ```
 
 `smoke.py` ничего не копирует — он сверяет байты репо с `~/.config` (включая
-`packs/`) и пишет «устарело: … — скопируй …». GUI подхватывается только после
-**Cmd+R** в окне; серверный плагин перезагружается на каждом шаге сам.
+`packs/`) и пишет «устарело: … — скопируй …». Окно-плагин Psychoscript
+(`init.js`, `embed-bundle.js`, `plugin.toml`) подхватывается после Reload в
+Settings › Extensions › Plugins или перезапуска окна (не только Cmd+R);
+серверный плагин перезагружается на каждом шаге сам.
 
 ## Ловушки
 
@@ -345,3 +347,23 @@ python3 tools/smoke.py                                       # ждём «Всё
      как русские: санитизация, mute-пузырь и busy-retry. После успешного `/say`
      `playClip()` делает ранние `pollBridge()` через 120 и 320 мс, не дожидаясь
      обычного опроса раз в 800 мс (иначе рот стартует с задержкой).
+
+40. **Окно — Psychoscript-плагин Rune 2.6+, а не старый Electron-бандл.**
+    `plugin.toml` обязан объявлять `capabilities = ["embeds", "network"]`
+    (без `embeds` `Embeds` кидает ошибку, без `network` молчит Http),
+    `package.json` — `"type":"module"` и `"exports":{"./gui-experimental":"./plugin.toml"}`.
+    `init.js` создаёт `Embeds.CreateAsync` с `html: PAGE_HTML` (внутри
+    `embed-bundle.js` + рантайм-шим), пинит `ui.embed` в `window.overlay`
+    по `ui.box` и шлёт `init/state/focus/visibility/events` через
+    `Embeds.PostMessage`. Страница шлёт в хост через
+    `window.opencode.postMessage` (очередь `window.__opencodeBridge`), а хост
+    вычитывает её и `Embeds.EvalAsync(..., drain)` каждые 100 мс — сигнал
+    `Embeds.Message.Connect` в некоторых окнах не срабатывает, без drain
+    застревают и hello, и fetch. Страничный fetch подменён на RPC
+    `fetch/fetchRes` → `Http.FetchAsync` (URL страницы `http://127.0.0.1:47821`
+    остаётся прежним). localStorage подменён на `storage` → `Store.Value`
+    (`x2ai-avatar-local-storage`). Начальный размер embed 1×1, чтобы
+    прозрачная поверхность не перехватывала клики, пока GUI не пришлёт
+    `bounds` (сторона left/right + w/h по видимым элементам). В `gui.template.cjs`
+    править логику окна по-прежнему можно, но `embed-bundle.js` надо
+    пересобрать через `tools/build.py` и скопировать в живую папку.

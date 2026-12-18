@@ -2678,7 +2678,9 @@ function startBridge(ctx) {
             }
             for (const script of scripts) await runScript(script, repo);
             const live = path.join(os.homedir(), ".config/opencode/plugins/x2ai-avatar");
-            fs.copyFileSync(path.join(repo, "plugins/x2ai-avatar/gui-experimental.cjs"), path.join(live, "gui-experimental.cjs"));
+            for (const f of ["gui-experimental.cjs", "embed-bundle.js", "init.js", "plugin.toml", "package.json"]) {
+              fs.copyFileSync(path.join(repo, "plugins/x2ai-avatar", f), path.join(live, f));
+            }
             fs.cpSync(path.join(repo, "plugins/x2ai-avatar/packs"), path.join(live, "packs"), { recursive: true });
             if (fs.existsSync(backup)) fs.rmSync(backup, { recursive: true, force: true });
             send(res, 200, { ok: true, name, files: clean.length });
@@ -2710,7 +2712,9 @@ function startBridge(ctx) {
           const rebuild = async () => {
             for (const script of scripts) await runScript(script, repo);
             const live = path.join(os.homedir(), ".config/opencode/plugins/x2ai-avatar");
-            fs.copyFileSync(path.join(repo, "plugins/x2ai-avatar/gui-experimental.cjs"), path.join(live, "gui-experimental.cjs"));
+            for (const f of ["gui-experimental.cjs", "embed-bundle.js", "init.js", "plugin.toml", "package.json"]) {
+              fs.copyFileSync(path.join(repo, "plugins/x2ai-avatar", f), path.join(live, f));
+            }
             fs.cpSync(path.join(repo, "plugins/x2ai-avatar/packs"), path.join(live, "packs"), { recursive: true });
           };
           const id = String(payload.id || "").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);

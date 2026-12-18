@@ -62,6 +62,10 @@ def main() -> int:
     )
     target = PLUGIN / "gui-experimental.cjs"
     target.write_text(out, encoding="utf-8")
+    # Психскрипт-оболочка init.js читает бандл как CommonJS-модуль и кладёт
+    # его в изолированный embed. Файл генерируется из того же out.
+    embed = PLUGIN / "embed-bundle.js"
+    embed.write_text("module.exports = " + json.dumps(out, ensure_ascii=False) + ";\n", encoding="utf-8")
     packs = json.loads(index)
     names = ", ".join(f"{k} ({len(v)})" for k, v in packs.items())
     print(f"готово: {target} ({target.stat().st_size / 1024:.0f} КБ), паки: {names}")

@@ -2492,6 +2492,7 @@ function createView(ctx) {
     "transition:transform 240ms cubic-bezier(.22,.85,.3,1)",
     "will-change:transform",
   ].join(";");
+  if (window.__x2aiNativeMode) subBox.style.transition = "none";
   // Субагент вдвое меньше основного персонажа.
   const SUB_SCALE = 0.5;
   const subImg = document.createElement("img");
@@ -3307,7 +3308,10 @@ function createView(ctx) {
   // Смена персонажа с анимацией: старый ныряет вниз, новый выныривает сверху.
   let swapping = false;
   const animateSwap = (next) => {
-    if (swapping || next === voice) {
+    // В нативном рендере кадры идут через снимки, поэтому CSS-переход
+    // 170/230 мс выглядит слайд-шоу; меняем персонажа сразу, а старый кадр
+    // остаётся на месте, пока новый не декодируется на хосте.
+    if (window.__x2aiNativeMode || swapping || next === voice) {
       apply(next);
       return;
     }
@@ -6704,6 +6708,9 @@ function createView(ctx) {
   let talkTimeout = null;
   const runPlan = (plan, thinking) => {
     let i = 0;
+    const scale = thinking ? 1.4 : 1;
+    const startedAt = Date.now();
+    let target = 0;
     const step = () => {
       if (!speaking) return;
       if (i >= plan.length) {
@@ -6718,7 +6725,11 @@ function createView(ctx) {
       // пере-ресемпливать спрайт на каждом кадре, и пиксель-арт выглядел
       // бледнее и мягче, чем в покое.
       box.style.transform = `translateY(${i % 2 ? -1 : 0}px)`;
-      talkTimeout = setTimeout(step, thinking ? item.delay * 1.4 : item.delay);
+      // Абсолютные метки от старта фразы: насос срабатывает пачкой раз в
+      // 20-40 мс, и рекурсивный setTimeout копил бы отставание на каждом
+      // кадре. Партитура talk-plan при этом остаётся прежней.
+      target += item.delay * scale;
+      talkTimeout = setTimeout(step, Math.max(0, startedAt + target - Date.now()));
     };
     step();
   };
@@ -9570,7 +9581,7 @@ function createView(ctx) {
         }
         // Губами двигает только тот чат, чья это озвучка: сервер пишет sid
         // в state-файл, а окно сравнивает его с текущим чатом.
-        const mine = !state.sid || !currentSid || state.sid === currentSid;
+        const mine = currentSid ? (!!state.sid && state.sid === currentSid) : !state.sid;
         // Субагент нашего окна: у него ОТДЕЛЬНЫЙ канал state.sub, который
         // основной чат не перезаписывает. Приоритет над любым state.speaking:
         // пока говорит субагент, основной спрайт стоит покоем.
@@ -9629,7 +9640,7 @@ function createView(ctx) {
           // Звучит другой чат: если рот уже шёл (переключились посреди фразы),
           // гасим его — иначе артикуляция первого чата продолжается во втором.
           hideSub();
-          if (bridgeSpeaking) {
+          if (bridgeSpeaking || speaking) {
             bridgeSpeaking = false;
             stopSpeaking();
           }
@@ -9889,6 +9900,8 @@ function createView(ctx) {
                 // Длительность ответа считаем на том же событии, что и
                 // артикуляцию: второй обработчик на succeeded не нужен.
                 if (name !== "session.execution.succeeded") return;
+                const reactSid = (event && event.data && event.data.sessionID) || "";
+                if (reactSid && currentSid && reactSid !== currentSid) return;
                 markActive(currentSid);
                 if (answerStartedAt > 0) {
                   lastAnswerMs = Date.now() - answerStartedAt;
@@ -10074,6 +10087,677 @@ function createView(ctx) {
   window.addEventListener("focus", onFocusChange);
   window.addEventListener("blur", onFocusChange);
   document.addEventListener("visibilitychange", onFocusChange);
+
+
+  // ── Нативный рендер для Psychoscript-окна ────────────────────────────────
+  // Старый DOM остаётся движком логики (речь, партитура рта, настройки,
+  // мост 127.0.0.1:47821), но его embed-поверхность непрозрачна и не
+  // перерисовывается. Хост получает компактный снимок видимых элементов
+  // и рисует их прозрачными нативными ui.image/ui.box поверх окна, а
+  // нажатия возвращает сюда через __x2aiNativeAction.
+  const __nativeRect = (el) => {
+    let x = 0, y = 0, cur = el, guard = 0;
+    while (cur && cur !== root && guard++ < 60) {
+      x += cur.offsetLeft || 0;
+      y += cur.offsetTop || 0;
+      const p = cur.offsetParent;
+      if (!p || p === cur) break;
+      cur = p;
+    }
+    const w = el.offsetWidth || 0, h = el.offsetHeight || 0;
+    return { x, y, w, h, right: x + w, bottom: y + h };
+  };
+  const __nativeTransform = (el) => {
+    let dx = 0, dy = 0, rot = 0, scale = 1, flip = false;
+    try {
+      const cs = window.getComputedStyle(el);
+      const op = parseFloat(cs.opacity);
+      const tr = String(cs.transform || "");
+      const m = tr.match(/^matrix\(([^)]+)\)$/);
+      if (m) {
+        const v = m[1].split(",").map(Number);
+        if (v.length === 6 && v.every((n) => Number.isFinite(n))) {
+          dx = v[4]; dy = v[5];
+          rot = Math.atan2(v[1], v[0]) * 180 / Math.PI;
+          scale = Math.hypot(v[0], v[1]) || 1;
+          if (v[0] < 0) flip = true;
+        }
+      }
+      return { dx, dy, rot, scale, flip, opacity: Number.isFinite(op) ? op : 1 };
+    } catch (e) {
+      return { dx: 0, dy: 0, rot: 0, scale: 1, flip: false, opacity: 1 };
+    }
+  };
+  const __nativeVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    try {
+      if (!el.getClientRects().length) return false;
+      const cs = window.getComputedStyle(el);
+      return cs.display !== "none" && cs.visibility !== "hidden";
+    } catch (e) { return false; }
+  };
+  const __nativePart = (el, includeTransform) => {
+    if (!__nativeVisible(el)) return null;
+    const r = __nativeRect(el);
+    if (!(r.w > 0 && r.h > 0)) return null;
+    const t = includeTransform ? __nativeTransform(el) : { dx: 0, dy: 0, rot: 0, scale: 1, flip: false, opacity: 1 };
+    return { r, t };
+  };
+  const __nativeButtons = [
+    ["gear", gear, "gear"], ["mute", muteBtn, "mute"], ["adult", adultBtn, "adult"],
+    ["swap", swapBtn, "swap"], ["repeat", repeatBtn, "repeat"], ["power", powerBtn, "power"],
+  ];
+  window.__x2aiNativeSnapshot = function () {
+    if (!root || !box) return null;
+    try {
+      const virtualW = Math.max(root.offsetWidth || 0, window.innerWidth || 1, 800);
+      const mainRight = box.style.left === "auto";
+      const mainSide = mainRight ? "right" : "left";
+      const sideX = (rect, side) => {
+        if (side === "right") return Math.max(0, virtualW - rect.right);
+        return rect.x;
+      };
+      const bottomOf = (rect) => -rect.bottom;
+      const imageOf = (el, side) => {
+        const p = __nativePart(el, true);
+        if (!p) return null;
+        const src = el.currentSrc || el.src || "";
+        if (!src || src.indexOf("data:image") !== 0) return null;
+        const own = __nativeTransform(el);
+        return {
+          src: src, side: side, x: sideX(p.r, side), bottom: bottomOf(p.r),
+          w: p.r.w, h: p.r.h,
+          dx: own.dx, dy: own.dy, rotate: own.rot, scale: own.scale,
+          flip: own.flip, opacity: own.opacity
+        };
+      };
+      let main = imageOf(img, mainSide);
+      if (main && box) {
+        const bt = __nativeTransform(box);
+        main.dx += bt.dx; main.dy += bt.dy; main.rotate += bt.rot;
+        main.flip = main.flip || bt.flip;
+      }
+      let sub = null;
+      if (subActive && __nativeVisible(subBox)) {
+        const subSide = subBox.style.left === "auto" ? "right" : "left";
+        const st = __nativeTransform(subBox);
+        const sr = __nativeRect(subBox);
+        // translateY(100%) прячет субагента под нижним краем.
+        if (st.dy < sr.h * 0.9) {
+          const sp = imageOf(subImg, subSide);
+          if (sp) {
+            sp.dx += 0; sp.dy += st.dy;
+            sub = sp;
+          }
+        }
+      }
+      let bubble = null;
+      if (__nativeVisible(bubble)) {
+        const br = __nativeRect(bubble);
+        const text = String(bubbleText.textContent || "");
+        if (text) {
+          bubble = {
+            side: mainSide, x: sideX(br, mainSide), bottom: bottomOf(br),
+            w: br.w, h: br.h, text: text,
+            tail: bubbleTail && bubbleTail.style.display !== "none",
+            opacity: __nativeTransform(bubble).opacity
+          };
+        }
+      }
+      const controls = [];
+      for (const [id, el, action] of __nativeButtons) {
+        if (!__nativeVisible(el)) continue;
+        const r = __nativeRect(el);
+        if (!(r.w > 0 && r.h > 0)) continue;
+        const tr = __nativeTransform(el);
+        controls.push({
+          id: id, action: action,
+          glyph: String(el.textContent || "").slice(0, 4),
+          label: String(el.getAttribute("aria-label") || ""),
+          side: mainSide, x: sideX(r, mainSide), bottom: bottomOf(r),
+          w: r.w, h: r.h,
+          opaque: tr.opacity > 0.5,
+          slashed: id === "adult" && adultSlash && adultSlash.style.display !== "none"
+        });
+      }
+      return {
+        side: mainSide, main: main, sub: sub, bubble: bubble,
+        controls: controls, panelOpen: !!panelOpen,
+        enabled: pluginOn(), width: virtualW,
+        active: !!(speaking || subActive),
+        voiceKey: String(voice || ""),
+        settings: {
+          keepAlive: !!keepAlive,
+          bubble: uiPrefs.bubble || "mute",
+          side: uiPrefs.side === "right" ? "right" : "left",
+          keys: uiPrefs.keys !== false,
+          react: uiPrefs.react !== false,
+          logs: !!uiPrefs.logs,
+          quiet: { on: !!quietState.on, from: quietState.from || "23:00", to: quietState.to || "09:00" },
+          speechMode: speechMode || "summary",
+          reason: reasonState ? reasonState.mode : "off",
+          adult: !!userAdult
+        }
+      };
+    } catch (e) {
+      return null;
+    }
+  };
+  window.__x2aiNativeFrames = function () {
+    try {
+      const frames = [];
+      const seen = {};
+      const addVoice = (v) => {
+        if (!v) return;
+        for (const st of ["closed", "half", "open", "round", "wide", "blink", "idle2"]) {
+          let u = "";
+          try { u = frame(v, st); } catch (e) {}
+          if (!u || u === EMPTY_FRAME || u.indexOf("data:image") !== 0) continue;
+          if (seen[u]) continue;
+          seen[u] = true;
+          frames.push(u);
+        }
+      };
+      addVoice(voice);
+      addVoice(subVoice);
+      let closed = "";
+      let subClosed = "";
+      try { closed = frame(voice, "closed") || ""; } catch (e) {}
+      if (subVoice) { try { subClosed = frame(subVoice, "closed") || ""; } catch (e) {} }
+      const key = String(voice) + "|" + String(subVoice) + "|" + String(activePack) +
+        "|" + String(closed === EMPTY_FRAME ? "0" : "1") + ":" + String(closed.length) +
+        "|" + (subVoice ? String(subClosed === EMPTY_FRAME ? "0" : "1") + ":" + String(subClosed.length) : "");
+      return { key: key, frames: frames };
+    } catch (e) {
+      return { key: "", frames: [] };
+    }
+  };
+  // ---- Native settings panel bridge ---------------------------------------
+  // The legacy DOM panel stays the source of truth: it builds views, owns
+  // inputs and talks to /speech, /user, /models, packs and localStorage.
+  // The native host only mirrors the live DOM tree (appearance + controls)
+  // and sends interactions back to the same elements.
+  let __panelIdSeq = 1;
+  const __panelIds = typeof WeakMap === "function" ? new WeakMap() : null;
+  let __panelLive = new Map();
+
+  function __panelIdOf(el) {
+    if (!__panelIds) {
+      if (!el.__x2aiPid) el.__x2aiPid = "p" + (__panelIdSeq++);
+      return el.__x2aiPid;
+    }
+    let id = __panelIds.get(el);
+    if (!id) {
+      id = "p" + (__panelIdSeq++);
+      __panelIds.set(el, id);
+    }
+    return id;
+  }
+
+  function __panelCssColor(v) {
+    const s = String(v || "").trim().toLowerCase();
+    if (!s || s === "none" || s === "transparent" || s === "inherit" || s === "currentcolor") return null;
+    let m = s.match(/^rgba?\(\s*([0-9.]+)[,\s]+([0-9.]+)[,\s]+([0-9.]+)(?:[,\s\/]+([0-9.]+))?\s*\)$/);
+    const hex2 = (n) => ("0" + Math.max(0, Math.min(255, Math.round(Number(n) || 0))).toString(16)).slice(-2);
+    if (m) {
+      const a = m[4] === undefined ? 1 : Math.max(0, Math.min(1, parseFloat(m[4])));
+      if (a <= 0) return null;
+      return "#" + hex2(m[1]) + hex2(m[2]) + hex2(m[3]) + hex2(a * 255);
+    }
+    if (/^#[0-9a-f]{3}$/.test(s)) return "#" + s[1] + s[1] + s[2] + s[2] + s[3] + s[3] + "ff";
+    if (/^#[0-9a-f]{6}$/.test(s)) return s + "ff";
+    if (/^#[0-9a-f]{8}$/.test(s)) return s;
+    return null;
+  }
+
+  function __panelPx(v) {
+    if (v === undefined || v === null || v === "" || v === "auto" || v === "normal" || v === "none") return null;
+    const n = parseFloat(v);
+    return isFinite(n) ? n : null;
+  }
+
+  function __panelInline(el) {
+    const out = {};
+    const raw = (el && el.getAttribute && el.getAttribute("style")) || "";
+    for (const part of raw.split(";")) {
+      const i = part.indexOf(":");
+      if (i <= 0) continue;
+      const k = part.slice(0, i).trim().toLowerCase();
+      const v = part.slice(i + 1).trim();
+      if (k) out[k] = v;
+    }
+    return out;
+  }
+
+  function __panelSize(el, cs, inline, prop) {
+    const iv = inline[prop];
+    if (typeof iv === "string" && iv) {
+      const t = iv.trim();
+      if (/%$/.test(t)) return t;
+      const n = parseFloat(t);
+      if (isFinite(n)) return n;
+    }
+    const cv = cs ? cs[prop === "width" ? "width" : "height"] : "";
+    if (typeof cv === "string" && /%$/.test(cv.trim())) return cv.trim();
+    // Resolved pixel widths are essential: flex children (flex:1; min-width:0),
+    // buttons and selects have no inline width, yet native controls otherwise
+    // fall back to their intrinsic width and overflow the 236px panel.
+    if (prop === "width" && el) {
+      const ow = el.offsetWidth;
+      if (ow > 0) return ow;
+      const cw = __panelPx(cv);
+      if (cw !== null && cw > 0) return cw;
+    }
+    return undefined;
+  }
+
+  function __panelTextStyle(el, cs) {
+    if (!cs) return { size: 12, color: "#e6e6e6" };
+    const size = __panelPx(cs.fontSize) || 12;
+    const fw = parseInt(cs.fontWeight, 10) || 400;
+    const weight = fw >= 700 ? "bold" : fw >= 600 ? "semibold" : fw >= 500 ? "medium" : "regular";
+    let lh = __panelPx(cs.lineHeight);
+    if (lh === null || lh === undefined) lh = Math.round(size * 1.35);
+    const out = {
+      size: size,
+      weight: weight,
+      lineHeight: lh,
+      color: __panelCssColor(cs.color) || "#e6e6e6"
+    };
+    const ff = String(cs.fontFamily || "").toLowerCase();
+    if (ff.indexOf("mono") >= 0) out.mono = true;
+    if (cs.textAlign === "center" || cs.textAlign === "right") out.textAlign = cs.textAlign === "right" ? "end" : "center";
+    const ws = String(cs.whiteSpace || "");
+    if (ws === "nowrap" || ws === "pre") out.noWrap = true;
+    if (String(cs.textOverflow || "") === "ellipsis") out.truncate = true;
+    const op = parseFloat(cs.opacity);
+    if (isFinite(op) && op < 0.999) out.opacity = op;
+    return out;
+  }
+
+  function __panelBoxStyle(el, cs, inline) {
+    const out = {};
+    if (!cs) return out;
+    const display = String(cs.display || "");
+    const flex = display.indexOf("flex") >= 0;
+    const dir = String(cs.flexDirection || "row");
+    out.row = flex && dir.indexOf("row") === 0;
+    if (flex) {
+      let gap = __panelPx(cs.gap);
+      if (gap === null || gap <= 0) gap = __panelPx(out.row ? cs.columnGap : cs.rowGap);
+      if (gap && gap > 0) out.gap = gap;
+      const self = String(cs.alignSelf || "");
+      if (self === "flex-start" || self === "start") out.alignSelf = "start";
+      else if (self === "center") out.alignSelf = "center";
+      else if (self === "flex-end" || self === "end") out.alignSelf = "end";
+      const al = String(cs.alignItems || "");
+      if (al === "center") out.align = "center";
+      else if (al === "flex-end" || al === "end") out.align = "end";
+      else if (al === "stretch") out.align = "stretch";
+      const ju = String(cs.justifyContent || "");
+      if (ju === "center") out.justify = "center";
+      else if (ju === "flex-end" || ju === "end") out.justify = "end";
+      else if (ju === "space-between") out.justify = "between";
+      const fg = parseFloat(cs.flexGrow || "0");
+      if (fg > 0) out.grow = fg;
+      if (String(cs.flexShrink) === "0") out.shrink = false;
+      if (String(cs.flexWrap || "") === "wrap") out.wrap = true;
+      const fb = String(cs.flexBasis || "").trim();
+      if (fb && fb !== "auto" && fb !== "content") {
+        if (/%$/.test(fb)) out.flexBasis = fb;
+        else {
+          const fbn = parseFloat(fb);
+          if (isFinite(fbn) && fbn > 0) out.flexBasis = fbn;
+        }
+      }
+    }
+    const pad = [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft].map(__panelPx).map((x) => x || 0);
+    if (pad[0] === pad[1] && pad[1] === pad[2] && pad[2] === pad[3]) {
+      if (pad[0] > 0) out.pad = pad[0];
+    } else {
+      if (pad[0] > 0) out.pt = pad[0];
+      if (pad[1] > 0) out.pr = pad[1];
+      if (pad[2] > 0) out.pb = pad[2];
+      if (pad[3] > 0) out.pl = pad[3];
+    }
+    const mar = [cs.marginTop, cs.marginRight, cs.marginBottom, cs.marginLeft].map(__panelPx).map((x) => x || 0);
+    if (mar[0] === mar[1] && mar[1] === mar[2] && mar[2] === mar[3]) {
+      if (mar[0] > 0) out.m = mar[0];
+    } else {
+      if (mar[0] > 0) out.mt = mar[0];
+      if (mar[1] > 0) out.mr = mar[1];
+      if (mar[2] > 0) out.mb = mar[2];
+      if (mar[3] > 0) out.ml = mar[3];
+    }
+    const w = __panelSize(el, cs, inline, "width");
+    if (w !== undefined) out.w = w;
+    const h = __panelSize(el, cs, inline, "height");
+    if (h !== undefined) out.h = h;
+    const maxH = __panelPx(cs.maxHeight);
+    if (maxH !== null && maxH > 0) out.maxH = maxH;
+    const minH = __panelPx(cs.minHeight);
+    if (minH !== null && minH > 0) out.minH = minH;
+    const minW = __panelPx(cs.minWidth);
+    if (minW !== null && minW >= 0) out.minW = minW;
+    const maxW = __panelPx(cs.maxWidth);
+    if (maxW !== null && maxW > 0) out.maxW = maxW;
+    const fill = __panelCssColor(cs.backgroundColor);
+    if (fill) out.fill = fill;
+    const bt = __panelPx(cs.borderTopWidth) || __panelPx(cs.borderLeftWidth) || 0;
+    if (bt > 0) {
+      out.borderWidth = bt;
+      const bc = __panelCssColor(cs.borderTopColor) || __panelCssColor(cs.borderLeftColor);
+      if (bc) out.border = bc;
+    }
+    const radius = __panelPx(cs.borderTopLeftRadius);
+    if (radius !== null && radius > 0) out.radius = radius;
+    const op = parseFloat(cs.opacity);
+    if (isFinite(op) && op < 0.999) out.opacity = op;
+    const ov = String(cs.overflow || "") + " " + String(cs.overflowY || "");
+    if (ov.indexOf("auto") >= 0 || ov.indexOf("scroll") >= 0) out.scrollY = true;
+    if (String(cs.overflow || "") === "hidden") out.clip = true;
+    const cur = String(cs.cursor || "");
+    if (cur === "pointer") out.cursor = "pointer";
+    const color = __panelCssColor(cs.color);
+    if (color) out.color = color;
+    // Keep the explicit inline background for hover states on clickable rows.
+    return out;
+  }
+
+  function __panelTextLayout(out, st) {
+    if (!out || !st) return out;
+    for (const k of ["w", "h", "minW", "maxW", "minH", "maxH", "grow", "m", "mx", "my", "mt", "mr", "mb", "ml", "opacity"]) {
+      if (st[k] !== undefined) out[k] = st[k];
+    }
+    if (st.shrink === false) out.shrink = false;
+    return out;
+  }
+
+  function __panelSerializeNode(node, live, parentCs) {
+    if (!node) return null;
+    if (node.nodeType === 3) {
+      const raw = String(node.nodeValue || "");
+      const text = raw.replace(/\s+/g, " ").trim();
+      if (!text) return null;
+      const ts = __panelTextStyle(null, parentCs);
+      delete ts.opacity;
+      return Object.assign({ k: "text", text: text }, ts);
+    }
+    if (node.nodeType !== 1) return null;
+    const el = node;
+    const tag = String(el.tagName || "").toLowerCase();
+    const cs = window.getComputedStyle(el);
+    if (!cs) return null;
+    if (cs.display === "none" || cs.visibility === "hidden" || el.hidden) return null;
+    const id = __panelIdOf(el);
+    live.set(id, el);
+    const inline = __panelInline(el);
+    const style = __panelBoxStyle(el, cs, inline);
+    // flex-basis maps onto the main axis of the parent flex container.
+    if (style.flexBasis !== undefined && style.w === undefined) {
+      const pdir = String((parentCs && parentCs.flexDirection) || "row");
+      if (pdir.indexOf("row") === 0) style.w = style.flexBasis;
+      else if (style.h === undefined) style.h = style.flexBasis;
+      delete style.flexBasis;
+    }
+    const textStyle = __panelTextStyle(el, cs);
+    const hoverable = !!(el.onmouseenter || el.onmouseover);
+    const tip = (panelView && panelView.name === "root") ? null : (String(el.title || el.getAttribute("aria-label") || "").trim() || null);
+    const disabled = !!el.disabled;
+    const tac = String(cs.textAlign || "");
+    const centerText = !style.row && (tac.indexOf("center") >= 0 || (tag === "button" && tac !== "left" && tac !== "start" && tac !== "right" && tac !== "end"));
+    const tagBox = tag === "div" || tag === "button" || tag === "label" || tag === "section" || tag === "fieldset" || tag === "span" || tag === "a" || tag === "p";
+
+    if (tag === "input") {
+      const type = String(el.type || "text").toLowerCase();
+      if (type === "file" || type === "hidden") return null;
+      if (type === "checkbox") {
+        live.set(id, el);
+        // Size of the checkbox lives in the box itself.
+        const cw = __panelPx(cs.width) || 13;
+        const ch = __panelPx(cs.height) || 13;
+        return { k: "check", id: id, checked: !!el.checked, w: cw, h: ch, style: style, dis: disabled, tip: tip, hov: hoverable };
+      }
+      live.set(id, el);
+      if (type === "range") {
+        return {
+          k: "range", id: id, value: parseFloat(el.value) || 0,
+          min: parseFloat(el.min) || 0, max: parseFloat(el.max) || 100, step: parseFloat(el.step) || 1,
+          style: style
+        };
+      }
+      return {
+        k: "field", id: id, type: type, value: String(el.value || ""),
+        placeholder: String(el.placeholder || ""), multiline: false,
+        maxLength: el.maxLength > 0 ? el.maxLength : 0,
+        style: style, textStyle: textStyle, dis: disabled, tip: tip
+      };
+    }
+    if (tag === "textarea") {
+      live.set(id, el);
+      return {
+        k: "field", id: id, type: "textarea", value: String(el.value || ""),
+        placeholder: String(el.placeholder || ""), multiline: true, style: style, textStyle: textStyle, dis: disabled, tip: tip
+      };
+    }
+    if (tag === "select") {
+      live.set(id, el);
+      const opts = [];
+      for (const o of Array.from(el.options || [])) {
+        opts.push({ value: String(o.value), label: String(o.textContent || o.value || "") });
+      }
+      return { k: "select", id: id, value: String(el.value || ""), options: opts, style: style, textStyle: textStyle, dis: disabled, tip: tip };
+    }
+    if (tag === "pre") {
+      return { k: "pre", id: id, value: String(el.textContent || ""), style: style, textStyle: textStyle };
+    }
+    if (tag === "hr") {
+      return { k: "hr", id: id, style: style };
+    }
+    if (tag === "br") return { k: "br" };
+    if (tag === "option") return null;
+
+    const clickable = tag === "button" || tag === "label" || String(cs.cursor || "") === "pointer" || !!el.onclick;
+    if (clickable) {
+      // A label toggles its nested checkbox; sending a click straight to the
+      // checkbox avoids relying on native label activation in WebKit.
+      let target = el;
+      if (tag === "label") {
+        const cb = el.querySelector && el.querySelector('input[type="checkbox"]');
+        if (cb) target = cb;
+      }
+      live.set(id, el);
+      if (target !== el) {
+        const tid = __panelIdOf(target);
+        live.set(tid, target);
+      }
+    }
+
+    const childNodes = [];
+    for (const ch of Array.from(el.childNodes || [])) {
+      const sn = __panelSerializeNode(ch, live, cs);
+      if (sn) childNodes.push(sn);
+    }
+
+    // Pure inline text spans become text nodes with their own text style.
+    const onlyText = childNodes.length > 0 && childNodes.every((c) => c.k === "text");
+    const isSpan = tag === "span";
+    if (isSpan && onlyText) {
+      const t = childNodes.map((c) => c.text).join(" ");
+      const out = __panelTextLayout(Object.assign({ k: "text", text: t }, textStyle), style);
+      if (style.noWrap) out.noWrap = true;
+      return out;
+    }
+
+    // Leaf text blocks stay boxes when they carry visual styling (padding,
+    // border, background, opacity), otherwise flatten to a text node.
+    if (!childNodes.length) {
+      const txt = String(el.textContent || "").replace(/\s+/g, " ").trim();
+      if (!txt) return null;
+      const hasBoxLook = style.fill || style.borderWidth || style.pad !== undefined ||
+        style.px !== undefined || style.py !== undefined || style.pt !== undefined ||
+        style.pb !== undefined || style.pl !== undefined || style.pr !== undefined ||
+        style.radius !== undefined || style.scrollY || style.w !== undefined ||
+        style.h !== undefined || style.minH !== undefined || style.maxH !== undefined ||
+        clickable;
+      if (!hasBoxLook && tagBox && style.alignSelf === undefined) {
+        return __panelTextLayout(Object.assign({ k: "text", text: txt }, textStyle), style);
+      }
+      const kids = [Object.assign({ k: "text", text: txt }, textStyle)];
+      let act = null;
+      if (clickable) {
+        let target = el;
+        if (tag === "label") {
+          const cb = el.querySelector && el.querySelector('input[type="checkbox"]');
+          if (cb) target = cb;
+        }
+        act = __panelIdOf(target);
+        if (target !== el) live.set(act, target);
+      }
+      const hov = hoverable;
+      return { k: "box", id: id, style: style, kids: kids, act: act, hov: hov, tip: tip, dis: disabled, ct: centerText };
+    }
+
+    let act = null;
+    if (clickable) {
+      let target = el;
+      if (tag === "label") {
+        const cb = el.querySelector && el.querySelector('input[type="checkbox"]');
+        if (cb) target = cb;
+      }
+      act = __panelIdOf(target);
+      if (target !== el) live.set(act, target);
+    }
+    // Divs/spans with only inline text children and no box look become text.
+    if (tagBox && onlyText && !style.fill && !style.borderWidth && style.pad === undefined &&
+        style.px === undefined && style.py === undefined && style.pt === undefined &&
+        style.pb === undefined && style.pl === undefined && style.pr === undefined &&
+        style.radius === undefined && !act && style.w === undefined && style.alignSelf === undefined) {
+      const t = childNodes.map((c) => c.text).join(" ");
+      return __panelTextLayout(Object.assign({ k: "text", text: t }, textStyle), style);
+    }
+    const hov2 = hoverable;
+    return { k: "box", id: id, style: style, kids: childNodes, act: act, hov: hov2, tip: tip, dis: disabled, ct: centerText };
+  }
+
+  window.__x2aiNativePanelSnapshot = function () {
+    try {
+      if (!panelOpen || !panel || !panel.isConnected) return null;
+      const rect = __nativeRect(panel);
+      const virtualW = Math.max(root ? (root.offsetWidth || 0) : 0, window.innerWidth || 1, 800);
+      const side = box && box.style && box.style.left === "auto" ? "right" : "left";
+      const live = new Map();
+      const nodes = [];
+      for (const ch of Array.from(panel.childNodes || [])) {
+        const sn = __panelSerializeNode(ch, live, null);
+        if (sn) nodes.push(sn);
+      }
+      __panelLive = live;
+      return {
+        side: side,
+        x: side === "right" ? Math.max(0, virtualW - rect.right) : Math.max(0, rect.x),
+        bottom: Math.max(0, -rect.bottom),
+        w: rect.w || 236,
+        h: rect.h || 0,
+        nodes: nodes
+      };
+    } catch (e) {
+      return null;
+    }
+  };
+
+  window.__x2aiNativePanelAction = function (id, type, value) {
+    try {
+      const el = __panelLive.get(String(id || ""));
+      if (!el || !el.isConnected) return false;
+      const kind = String(type || "click");
+      if (kind === "hover") {
+        const on = !!value;
+        if (el.onmouseenter || el.onmouseover) {
+          el.dispatchEvent(new MouseEvent(on ? "mouseenter" : "mouseleave", { bubbles: false, cancelable: false }));
+        }
+      } else if (kind === "click") {
+        el.click();
+      } else if (kind === "keydown") {
+        const key = String(value || "Enter");
+        const ev = new KeyboardEvent("keydown", { key: key, code: key === "Enter" ? "Enter" : key, bubbles: true, cancelable: true });
+        el.dispatchEvent(ev);
+      } else {
+        if (el.type === "checkbox") {
+          if (el.checked !== !!value) el.checked = !!value;
+        } else {
+          el.value = value === undefined || value === null ? "" : String(value);
+        }
+        const ev = new Event(kind === "change" ? "change" : "input", { bubbles: true });
+        el.dispatchEvent(ev);
+      }
+      try {
+        window.__x2aiNativePanelDirty = true;
+        if (window.__x2aiNativePublish) window.__x2aiNativePublish();
+      } catch (e) {}
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
+
+  window.__x2aiNativeAction = function (name, arg) {
+    try {
+      switch (String(name || "")) {
+        case "char": onCharClick({ target: img }); break;
+        case "bubble": hideBubble(); break;
+        case "gear": togglePanel(); break;
+        case "mute": cycleAudio(); break;
+        case "adult": adultBtn.onclick({ stopPropagation() {} }); break;
+        case "swap": swapBtn.onclick({ stopPropagation() {} }); break;
+        case "repeat": repeatBtn.onclick({ stopPropagation() {} }); break;
+        case "power": powerBtn.onclick({ stopPropagation() {} }); break;
+        case "panel": togglePanel(!!arg); break;
+        default: break;
+      }
+    } catch (e) {}
+  };
+
+  window.__x2aiNativeSetting = function (name, value) {
+    try {
+      switch (String(name || "")) {
+        case "keepAlive":
+          keepAlive = !!value;
+          bridge("/speech", { keepAlive: keepAlive, sid: currentSid || "" }).catch(() => {});
+          return true;
+        case "keys":
+          saveUiPref({ keys: !!value });
+          return true;
+        case "react":
+          saveUiPref({ react: !!value });
+          return true;
+        case "logs":
+          saveUiPref({ logs: !!value });
+          return true;
+        case "bubble":
+          if (["off", "mute", "always"].indexOf(value) >= 0) {
+            saveUiPref({ bubble: value });
+            paintBubble();
+            return true;
+          }
+          break;
+        case "side":
+          if (value === "left" || value === "right") {
+            saveUiPref({ side: value });
+            applySide(voice);
+            return true;
+          }
+          break;
+        case "quiet":
+          quietState = Object.assign({}, quietState, value && typeof value === "object" ? value : { on: !!value });
+          bridge("/speech", { quiet: quietState, sid: currentSid || "" }).catch(() => {});
+          return true;
+        default:
+          break;
+      }
+    } catch (e) {}
+    return false;
+  };
 
   // Единая уборка: таймеры, опросы, подписка и слушатели документа.
   const teardown = () => {

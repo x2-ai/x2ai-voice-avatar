@@ -16,6 +16,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugins" / "x2ai-avatar" / "gui-experimental.cjs"
 TEMPLATE = ROOT / "plugins" / "x2ai-avatar" / "gui.template.cjs"
+INIT = ROOT / "plugins" / "x2ai-avatar" / "init.js"
+EMBED_BUNDLE = ROOT / "plugins" / "x2ai-avatar" / "embed-bundle.js"
+MANIFEST = ROOT / "plugins" / "x2ai-avatar" / "plugin.toml"
+PACKAGE = ROOT / "plugins" / "x2ai-avatar" / "package.json"
 TTS = ROOT / "plugins" / "x2ai-tts-done.js"
 SPRITES = ROOT / "plugins" / "x2ai-avatar" / "sprites.json"
 LINES = ROOT / "plugins" / "x2ai-avatar" / "lines.json"
@@ -36,7 +40,7 @@ def bad(name: str, detail: str = "") -> None:
 
 
 def check_syntax() -> None:
-    for path in (PLUGIN, TEMPLATE, TTS):
+    for path in (PLUGIN, TEMPLATE, INIT, EMBED_BUNDLE, TTS):
         if not path.exists():
             bad(f"нет файла {path.relative_to(ROOT)}")
             continue
@@ -469,11 +473,81 @@ def check_bridge() -> None:
         ok(f"мост: /models ({len(models.get('models') or [])} шт.)")
 
 
+def check_psychoscript() -> None:
+    """Psychoscript-оболочка: манифест, ESM-обёртка, мост embed -> хост."""
+    if not MANIFEST.exists():
+        bad("нет plugin.toml")
+    else:
+        text = MANIFEST.read_text(encoding="utf-8")
+        for marker in (
+            'id = "x2ai-avatar"',
+            'contract = "1.15"',
+            'capabilities = ["embeds", "network"]',
+            'x2ai-avatar-local-storage',
+        ):
+            if marker in text:
+                ok(f"plugin.toml: «{marker}»")
+            else:
+                bad(f"plugin.toml: нет «{marker}»")
+    if not PACKAGE.exists():
+        bad("нет package.json")
+    else:
+        try:
+            pkg = json.loads(PACKAGE.read_text(encoding="utf-8"))
+        except Exception as exc:
+            bad("package.json: не JSON", str(exc)[:160])
+        else:
+            if pkg.get("type") == "module" and pkg.get("exports", {}).get("./gui-experimental") == "./plugin.toml":
+                ok("package.json: ESM + экспорт ./gui-experimental")
+            else:
+                bad("package.json: нет type=module / exports ./gui-experimental -> ./plugin.toml")
+    if not INIT.exists():
+        bad("нет init.js")
+    else:
+        text = INIT.read_text(encoding="utf-8")
+        for marker in (
+            'plugin.defineWindow',
+            'Embeds.CreateAsync',
+            'Embeds.PostMessage',
+            'Embeds.EvalAsync',
+            'Embeds.Message.Connect',
+            'Http.FetchAsync',
+            'window.__opencodeBridge',
+            'handleMessage',
+            'handleFetch',
+            'handleStorage',
+            'sendInit',
+            'ui.embed',
+            '"window.overlay"',
+            'x2ai-avatar-local-storage',
+        ):
+            if marker in text:
+                ok(f"init.js: «{marker}»")
+            else:
+                bad(f"init.js: нет «{marker}»")
+        for gone in ("47999", 'dbg("host-start"'):
+            if gone in text:
+                bad(f"init.js: осталась отладка «{gone}»")
+    if not EMBED_BUNDLE.exists():
+        bad("нет embed-bundle.js — запусти python3 tools/build.py")
+    else:
+        text = EMBED_BUNDLE.read_text(encoding="utf-8", errors="replace")
+        if text.startswith("module.exports = ") and len(text) > 100000:
+            ok(f"embed-bundle.js: {len(text) // 1024} КБ")
+        else:
+            bad("embed-bundle.js: неожиданное содержимое — запусти python3 tools/build.py")
+
+
 def check_deploy() -> None:
     """Сверяет живые копии с репозиторием: «задеплоено» без проверки байт врёт."""
     home = Path.home()
+    live_avatar = home / ".config/opencode/plugins/x2ai-avatar"
     pairs = [
-        (PLUGIN, home / ".config/opencode/plugins/x2ai-avatar/gui-experimental.cjs"),
+        (PLUGIN, live_avatar / "gui-experimental.cjs"),
+        (EMBED_BUNDLE, live_avatar / "embed-bundle.js"),
+        (INIT, live_avatar / "init.js"),
+        (MANIFEST, live_avatar / "plugin.toml"),
+        (PACKAGE, live_avatar / "package.json"),
         (TTS, home / ".config/opencode/plugins/x2ai-tts-done.js"),
         (SERVER, home / ".config/opencode/x2ai-teratts/server.py"),
         (SEND, home / ".config/opencode/x2ai-teratts/send.py"),
@@ -511,6 +585,7 @@ def check_talk_plan() -> None:
 
 def main() -> int:
     check_syntax()
+    check_psychoscript()
     check_bundle_markers()
     check_sprites()
     check_lines()
