@@ -6697,7 +6697,10 @@ function createView(ctx) {
       for (const o of Array.from(el.options || [])) {
         opts.push({ value: String(o.value), label: String(o.textContent || o.value || "") });
       }
-      return { k: "select", id: id, value: String(el.value || ""), options: opts, style: style, textStyle: textStyle, dis: disabled, tip: tip };
+      const er = __nativeRect(el), pr = __nativeRect(panel);
+      return { k: "select", id: id, value: String(el.value || ""), options: opts,
+        rect: { x: er.x - pr.x, y: er.y - pr.y, w: er.w, h: er.h },
+        style: style, textStyle: textStyle, dis: disabled, tip: tip };
     }
     if (tag === "pre") {
       return { k: "pre", id: id, value: String(el.textContent || ""), style: style, textStyle: textStyle };

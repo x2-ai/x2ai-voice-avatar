@@ -716,6 +716,7 @@ module.exports = plugin.defineWindow((ctx) => {
   let visualVer = 0;
   let panelState = null;
   let panelVer = 0;
+  let openSelect = null;
   const fieldEditors = new Map();
   const panelFieldIds = new Set();
   let shownMain = null;
@@ -1106,23 +1107,30 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     if (kind === "select") {
       const st = n.style || {};
-      const p = panelLayoutFromStyle(st);
-      p.key = key;
+      const p = panelBoxFromStyle(st, key);
       if (!p.w && st.width === undefined) p.w = "100%";
       const opts = [];
       const list = Array.isArray(n.options) ? n.options : [];
       for (const o of list) opts.push({ value: String(o.value), label: String(o.label) });
       const value = String(n.value === undefined || n.value === null ? "" : n.value);
-      let found = false;
-      for (const o of opts) { if (o.value === value) { found = true; break; } }
-      p.value = found ? value : undefined;
-      p.placeholder = found ? undefined : (opts[0] && opts[0].label ? opts[0].label : undefined);
-      p.options = opts;
-      if (n.dis) p.disabled = true;
-      p.onChange = (e) => {
-        if (e && e.value !== undefined) callPanelAction(n.id, "change", String(e.value));
+      let currentLabel = "";
+      for (const o of opts) { if (o.value === value) { currentLabel = o.label; break; } }
+      if (!currentLabel) currentLabel = (opts[0] && opts[0].label) || value;
+      const colorHex = (n.textStyle && n.textStyle.color) || st.color || "#e6e6e6";
+      const sz = Math.max(9, Number(n.textStyle && n.textStyle.size) || 11);
+      const selP = Object.assign(p, {
+        row: undefined, align: "center", justify: "between",
+        role: "button", label: currentLabel, cursor: n.dis ? "not-allowed" : "pointer"
+      });
+      if (n.dis) selP.disabled = true;
+      else selP.onPress = () => {
+        openSelect = (openSelect && openSelect.id === n.id) ? null : n;
+        redraw.Fire();
       };
-      return ui.select(p);
+      return ui.row(selP, [
+        ui.text(currentLabel, { key: key + "-lbl", size: sz, color: ui.hex(colorHex), noWrap: true, truncate: true, grow: 1 }),
+        ui.text("▾", { key: key + "-car", size: 10, color: ui.hex(colorHex), noWrap: true })
+      ]);
     }
     if (kind === "pre") {
       const st = n.style || {};
@@ -1344,6 +1352,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     if (payload.type === "panel") {
       panelState = payload.panel || null;
+      if (!panelState) openSelect = null;
       panelVer++;
       if (!panelState) {
         for (const ent of fieldEditors.values()) {
@@ -1753,6 +1762,55 @@ module.exports = plugin.defineWindow((ctx) => {
               }, [
                 ui.col({ key: "x2ai-panel-col", w: "100%", gap: 0, align: "stretch" }, pKids)
               ]));
+              if (openSelect && Array.isArray(openSelect.options) && openSelect.options.length && openSelect.rect) {
+                const r = openSelect.rect;
+                const ph = Math.max(0, Number(panelState.h) || 0);
+                const mw = Math.max(80, Number(r.w) || pw);
+                const rowH = 24;
+                const mh = Math.min(300, openSelect.options.length * rowH + 8);
+                const selBottom = pb + ph - (Number(r.y) || 0) - (Number(r.h) || 0);
+                const selTop = pb + ph - (Number(r.y) || 0);
+                const below = selBottom - mh - 2;
+                const mBottom = (below >= 4 ? below : selTop + 2);
+                const mX = pSide === "right"
+                  ? Math.max(0, px + pw - (Number(r.x) || 0) - (Number(r.w) || 0))
+                  : Math.max(0, px + (Number(r.x) || 0));
+                const mPin = pSide === "right" ? { right: mX, bottom: mBottom } : { left: mX, bottom: mBottom };
+                const curVal = String(openSelect.value === undefined || openSelect.value === null ? "" : openSelect.value);
+                const colorHex = (openSelect.textStyle && openSelect.textStyle.color) || "#e6e6e6";
+                const optRows = [];
+                for (let oi = 0; oi < openSelect.options.length; oi++) {
+                  const o = openSelect.options[oi];
+                  const ok = String(o && o.value !== undefined ? o.value : "") === curVal;
+                  const kids = [
+                    ui.text(String(o && o.label !== undefined ? o.label : ""), {
+                      key: "x2ai-sel-opt-t-" + oi, size: 11, color: ui.hex(colorHex), noWrap: true, truncate: true, grow: 1
+                    })
+                  ];
+                  if (ok) kids.push(ui.text("✓", { key: "x2ai-sel-opt-c-" + oi, size: 10, color: ui.hex("#bcd6ff") }));
+                  optRows.push(ui.row({
+                    key: "x2ai-sel-opt-" + oi,
+                    w: "100%", h: rowH, px: 6, align: "center", justify: "between",
+                    radius: 4, fill: ok ? ui.hex("#ffffff18") : undefined, hover: ui.hex("#ffffff14"),
+                    role: "button", label: String(o && o.label || ""), cursor: "pointer",
+                    onPress: () => {
+                      const pick = String(o && o.value !== undefined ? o.value : "");
+                      const sid = openSelect.id;
+                      openSelect = null;
+                      callPanelAction(sid, "change", pick);
+                      redraw.Fire();
+                    }
+                  }, kids));
+                }
+                children.push(ui.box({
+                  key: "x2ai-select-menu",
+                  pin: mPin, w: mw, h: mh,
+                  fill: ui.hex("#23262c"), border: ui.hex("#ffffff38"), borderWidth: 1,
+                  radius: 8, pad: 4, shadow: "floating", clip: true
+                }, [
+                  ui.col({ key: "x2ai-select-menu-col", w: "100%", gap: 2, align: "stretch" }, optRows)
+                ]));
+              }
             }
           }
           return ui.box({
