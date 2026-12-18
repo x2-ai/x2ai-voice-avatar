@@ -10123,6 +10123,14 @@ function createView(ctx) {
           if (v[0] < 0) flip = true;
         }
       }
+      const scv = String((el.style && el.style.scale) || cs.scale || "").trim();
+      if (scv && scv !== "none") {
+        const sx = parseFloat(scv.split(/\s+/)[0]);
+        if (Number.isFinite(sx)) {
+          if (sx < 0) flip = true;
+          scale *= Math.abs(sx) || 1;
+        }
+      }
       return { dx, dy, rot, scale, flip, opacity: Number.isFinite(op) ? op : 1 };
     } catch (e) {
       return { dx: 0, dy: 0, rot: 0, scale: 1, flip: false, opacity: 1 };
@@ -10158,6 +10166,27 @@ function createView(ctx) {
         return rect.x;
       };
       const bottomOf = (rect) => -rect.bottom;
+      const __mirrorCache = window.__x2aiMirrorCache || (window.__x2aiMirrorCache = new Map());
+      const __mirrorSrc = (el, src) => {
+        if (!src || src.indexOf("data:image") !== 0) return src;
+        const hit = __mirrorCache.get(src);
+        if (hit) return hit;
+        try {
+          const w = el.naturalWidth || el.width || 0;
+          const h = el.naturalHeight || el.height || 0;
+          if (!(w > 0 && h > 0)) return src;
+          const cv = document.createElement("canvas");
+          cv.width = w; cv.height = h;
+          const cx = cv.getContext("2d");
+          if (!cx) return src;
+          cx.translate(w, 0); cx.scale(-1, 1);
+          cx.drawImage(el, 0, 0, w, h);
+          const out = cv.toDataURL("image/png");
+          if (__mirrorCache.size > 40) __mirrorCache.clear();
+          __mirrorCache.set(src, out);
+          return out;
+        } catch (e) { return src; }
+      };
       const imageOf = (el, side) => {
         const p = __nativePart(el, true);
         if (!p) return null;
@@ -10177,6 +10206,7 @@ function createView(ctx) {
         main.dx += bt.dx; main.dy += bt.dy; main.rotate += bt.rot;
         main.flip = main.flip || bt.flip;
       }
+      if (main && main.flip) { main.src = __mirrorSrc(img, main.src); main.flip = false; }
       let sub = null;
       if (subActive && __nativeVisible(subBox)) {
         const subSide = subBox.style.left === "auto" ? "right" : "left";
@@ -10187,6 +10217,7 @@ function createView(ctx) {
           const sp = imageOf(subImg, subSide);
           if (sp) {
             sp.dx += 0; sp.dy += st.dy;
+            if (sp.flip) { sp.src = __mirrorSrc(subImg, sp.src); sp.flip = false; }
             sub = sp;
           }
         }
@@ -10220,8 +10251,41 @@ function createView(ctx) {
           slashed: id === "adult" && adultSlash && adultSlash.style.display !== "none"
         });
       }
+      let zzzPart = null;
+      try {
+        if (typeof zzz !== "undefined" && zzz && __nativeVisible(zzz)) {
+          const zt = __nativeTransform(zzz);
+          if (zt.opacity > 0.03) {
+            const zr = __nativeRect(zzz);
+            zzzPart = {
+              side: mainSide, x: sideX(zr, mainSide), bottom: bottomOf(zr),
+              w: Math.max(1, zr.w), h: Math.max(1, zr.h),
+              opacity: zt.opacity, text: String(zzz.textContent || "z")
+            };
+          }
+        }
+      } catch (e) {}
+      const fxParts = [];
+      try {
+        if (typeof fx !== "undefined" && fx && fx.isConnected) {
+          for (const el of fx.children) {
+            if (!__nativeVisible(el)) continue;
+            const ft = __nativeTransform(el);
+            if (ft.opacity < 0.03) continue;
+            const fr = __nativeRect(el);
+            if (!(fr.w > 0 && fr.h > 0)) continue;
+            const txt = String(el.textContent || "");
+            fxParts.push({
+              text: txt, blush: !txt,
+              side: mainSide, x: sideX(fr, mainSide), bottom: bottomOf(fr),
+              w: fr.w, h: fr.h, opacity: ft.opacity
+            });
+          }
+        }
+      } catch (e) {}
       return {
         side: mainSide, main: main, sub: sub, bubble: bubble,
+        zzz: zzzPart, fx: fxParts,
         controls: controls, panelOpen: !!panelOpen,
         enabled: pluginOn(), width: virtualW,
         active: !!(speaking || subActive),
@@ -10713,6 +10777,9 @@ function createView(ctx) {
         case "repeat": repeatBtn.onclick({ stopPropagation() {} }); break;
         case "power": powerBtn.onclick({ stopPropagation() {} }); break;
         case "panel": togglePanel(!!arg); break;
+        case "hk-m": if (uiPrefs.keys && pluginOn()) cycleAudio(); break;
+        case "hk-s": if (uiPrefs.keys && pluginOn()) stopAll(); break;
+        case "hk-a": if (uiPrefs.keys && pluginOn()) togglePanel(); break;
         default: break;
       }
     } catch (e) {}

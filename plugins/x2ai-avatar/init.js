@@ -79,6 +79,14 @@ const RUNTIME = String.raw`
     };
   })();
   window.__x2aiNativeMode = true;
+  try {
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText = function (text) {
+        rawSend({ type: "clipboard", text: String(text === undefined ? "" : text) });
+        return Promise.resolve();
+      };
+    }
+  } catch (e) {}
   var hostStorage = {};
   var hostFocused = true;
   var hostVisible = true;
@@ -597,12 +605,53 @@ const RUNTIME = String.raw`
       pending.resolve(makeResponse(msg));
       return;
     }
+    if (msg.type === "pickResult") {
+      var pickInput = window.__x2aiPickReq && window.__x2aiPickReq[msg.reqId];
+      if (window.__x2aiPickReq) delete window.__x2aiPickReq[msg.reqId];
+      if (!pickInput) return;
+      var picked = [];
+      var list = Array.isArray(msg.files) ? msg.files : [];
+      for (var pi = 0; pi < list.length; pi++) {
+        var pf = list[pi];
+        if (!pf || typeof pf.data !== "string") continue;
+        var rawBin;
+        try { rawBin = atob(pf.data); } catch (e) { continue; }
+        var rawBytes = new Uint8Array(rawBin.length);
+        for (var bi = 0; bi < rawBin.length; bi++) rawBytes[bi] = rawBin.charCodeAt(bi);
+        (function (bytes, item) {
+          picked.push({
+            name: String(item.name || "file"),
+            webkitRelativePath: String(item.relPath || item.name || ""),
+            arrayBuffer: function () { return Promise.resolve(bytes.buffer.slice(0)); }
+          });
+        })(rawBytes, pf);
+      }
+      try { Object.defineProperty(pickInput, "files", { value: picked, configurable: true }); }
+      catch (e) { try { pickInput.files = picked; } catch (e2) {} }
+      try { pickInput.dispatchEvent(new Event("change", { bubbles: true })); } catch (e) {}
+      return;
+    }
     if (msg.type === "event") {
       if (!started) pendingEvents.push(msg);
       else dispatchEvent(msg.name, msg.event);
       return;
     }
   }
+
+  window.__x2aiPickSeq = 0;
+  window.__x2aiPickReq = {};
+  try {
+    var __origInputClick = HTMLInputElement.prototype.click;
+    HTMLInputElement.prototype.click = function () {
+      if (this && this.type === "file") {
+        var reqId = "pick" + (++window.__x2aiPickSeq);
+        window.__x2aiPickReq[reqId] = this;
+        rawSend({ type: "pick", reqId: reqId, dir: !!this.webkitdirectory, accept: String(this.accept || ""), multiple: !!this.multiple });
+        return;
+      }
+      return __origInputClick.apply(this, arguments);
+    };
+  } catch (e) {}
 
   window.addEventListener("opencode:message", function (ev) {
     var msg = ev && ev.detail !== undefined ? ev.detail : (ev && ev.data);
@@ -642,6 +691,8 @@ module.exports = plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server");
   const App = ctx.GetService("App");
   const Images = ctx.GetService("Images");
+  let Clipboard = null;
+  try { Clipboard = ctx.GetService("Clipboard"); } catch (e) {}
 
   if (!Embeds || !Embeds.Available || !Embeds.Available()) return;
 
@@ -1207,6 +1258,58 @@ module.exports = plugin.defineWindow((ctx) => {
     });
   }
 
+  function handlePick(payload) {
+    const reqId = String(payload.reqId || "");
+    if (!reqId) return;
+    task.spawn(async () => {
+      const out = [];
+      try {
+        const Files = ctx.GetService("Files");
+        const node = require("fs");
+        const pathMod = require("path");
+        if (payload.dir) {
+          const dirPath = await Files.PickDirectoryAsync({ title: "Выберите папку пака" });
+          if (dirPath) {
+            const rootName = pathMod.basename(dirPath);
+            const walk = (dir, rel) => {
+              const names = node.readdirSync(dir, { withFileTypes: true });
+              for (const ent of names) {
+                const full = pathMod.join(dir, ent.name);
+                const sub = rel ? rel + "/" + ent.name : ent.name;
+                if (ent.isDirectory()) {
+                  if (!ent.name.startsWith(".")) walk(full, sub);
+                } else if (ent.isFile() && !ent.name.startsWith(".")) {
+                  if (!/\.(png|jpe?g|webp|json)$/i.test(ent.name)) continue;
+                  out.push({ path: full, rel: rootName + "/" + sub });
+                }
+              }
+            };
+            try { walk(dirPath, ""); } catch (e) {}
+          }
+        } else {
+          const picked = await Files.PickFileAsync({
+            title: "Выберите файл",
+            multiple: !!payload.multiple,
+            filters: [{ name: "Файлы", extensions: ["png", "webp", "jpeg", "jpg", "json"] }]
+          });
+          if (Array.isArray(picked)) {
+            for (const full of picked) out.push({ path: full, rel: pathMod.basename(full) });
+          }
+        }
+        const files = [];
+        for (const item of out) {
+          try {
+            const buf = node.readFileSync(item.path);
+            files.push({ name: pathMod.basename(item.path), relPath: item.rel || pathMod.basename(item.path), data: buf.toString("base64") });
+          } catch (e) {}
+        }
+        post({ type: "pickResult", reqId: reqId, files: files });
+      } catch (e) {
+        try { post({ type: "pickResult", reqId: reqId, files: [], error: String((e && e.message) || e) }); } catch (e2) {}
+      }
+    });
+  }
+
   function handleStorage(payload) {
     const key = String(payload.key || "");
     if (!key) return;
@@ -1262,7 +1365,12 @@ module.exports = plugin.defineWindow((ctx) => {
       }
       return;
     }
+    if (payload.type === "clipboard") {
+      try { if (Clipboard && Clipboard.CopyText) Clipboard.CopyText(String(payload.text || "")); } catch (e) {}
+      return;
+    }
     if (payload.type === "fetch") return handleFetch(payload);
+    if (payload.type === "pick") return handlePick(payload);
     if (payload.type === "storage") return handleStorage(payload);
     if (payload.type === "bounds") return handleBounds(payload);
     if (payload.type === "bootError") {
@@ -1316,6 +1424,27 @@ module.exports = plugin.defineWindow((ctx) => {
         event: { data: event.data }
       });
     });
+  } catch (e) {}
+
+  // Глобальные горячие клавиши оригинала: mod+shift+M/S/A.
+  try {
+    if (ctx.AddCommand) {
+      const hotOn = () => !!(visual && visual.enabled && visual.settings && visual.settings.keys !== false);
+      const bind = (id, title, key) => {
+        ctx.AddCommand({
+          id: id,
+          title: title,
+          hidden: true,
+          editable: false,
+          bind: "mod+shift+" + key,
+          enabled: hotOn,
+          run: function () { if (!hotOn()) return false; callAction("hk-" + key); return true; }
+        });
+      };
+      bind("x2ai-mute", "x2ai: переключить режим звука", "m");
+      bind("x2ai-stop", "x2ai: остановить озвучку", "s");
+      bind("x2ai-panel", "x2ai: открыть/закрыть настройки", "a");
+    }
   } catch (e) {}
 
   overlaySlot = ctx.AddSlot({
@@ -1393,7 +1522,7 @@ module.exports = plugin.defineWindow((ctx) => {
                   h: Math.max(1, m.h),
                   offset: { x: m.dx || 0, y: m.dy || 0 },
                   rotate: m.rotate || 0,
-                  scale: m.scale || 1,
+                  scale: Math.abs(m.scale || 1),
                   opacity: m.opacity === undefined ? 1 : m.opacity
                 }, [
                   ui.image({
@@ -1413,7 +1542,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 h: Math.max(1, m.h),
                 offset: { x: m.dx || 0, y: m.dy || 0 },
                 rotate: m.rotate || 0,
-                scale: m.scale || 1,
+                scale: Math.abs(m.scale || 1),
                 opacity: m.opacity === undefined ? 1 : m.opacity,
                 role: "button",
                 label: "x2ai avatar",
@@ -1442,7 +1571,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 h: Math.max(1, s.h),
                 offset: { x: s.dx || 0, y: s.dy || 0 },
                 rotate: s.rotate || 0,
-                scale: s.scale || 1,
+                scale: Math.abs(s.scale || 1),
                 opacity: s.opacity === undefined ? 1 : s.opacity
               }, [
                 ui.image({
@@ -1478,6 +1607,52 @@ module.exports = plugin.defineWindow((ctx) => {
                   color: ui.hex("#eef3ffee"),
                   wrap: true
                 })
+              ]));
+            }
+            if (cur.zzz && cur.zzz.visible !== false) {
+              const z = cur.zzz;
+              children.push(ui.box({
+                key: "x2ai-zzz",
+                pin: pinAt(z.x, z.bottom),
+                w: Math.max(8, z.w || 10),
+                h: Math.max(12, z.h || 16),
+                opacity: z.opacity === undefined ? 1 : z.opacity
+              }, [ui.text(String(z.text || "z"), { key: "x2ai-zzz-t", size: 13, lineHeight: 14, color: ui.hex("#ffffffcc"), noWrap: true })]));
+            }
+            if (Array.isArray(cur.fx)) {
+              for (let fi = 0; fi < cur.fx.length; fi++) {
+                const f = cur.fx[fi];
+                if (!f) continue;
+                if (f.blush) {
+                  children.push(ui.box({
+                    key: "x2ai-fx-blush-" + fi,
+                    pin: pinAt(f.x, f.bottom),
+                    w: Math.max(4, f.w), h: Math.max(4, f.h),
+                    radius: Math.max(2, Math.min(f.w, f.h) / 2),
+                    fill: ui.hex("#ff788c66"),
+                    opacity: f.opacity === undefined ? 1 : f.opacity
+                  }));
+                } else {
+                  children.push(ui.box({
+                    key: "x2ai-fx-" + fi,
+                    pin: pinAt(f.x, f.bottom),
+                    w: Math.max(8, f.w), h: Math.max(12, f.h),
+                    opacity: f.opacity === undefined ? 1 : f.opacity
+                  }, [ui.text(String(f.text || ""), { key: "x2ai-fx-t-" + fi, size: 13, lineHeight: 14, color: ui.hex("#ffffffdd"), noWrap: true })]));
+                }
+              }
+            }
+            if (cur.bubble && cur.bubble.tail) {
+              children.push(ui.box({
+                key: "x2ai-bubble-tail",
+                pin: pinAt(cur.bubble.x + 10, Math.max(0, cur.bubble.bottom - 10)),
+                w: 14, h: 8,
+                row: true, gap: 2, align: "center", justify: "center",
+                opacity: 0.8
+              }, [
+                ui.box({ key: "x2ai-tail-0", w: 7, h: 7, radius: 4, fill: ui.hex("#c8dcffbf") }),
+                ui.box({ key: "x2ai-tail-1", w: 5, h: 5, radius: 3, fill: ui.hex("#c8dcffbf") }),
+                ui.box({ key: "x2ai-tail-2", w: 3, h: 3, radius: 2, fill: ui.hex("#c8dcffbf") })
               ]));
             }
             const controls = Array.isArray(cur.controls) ? cur.controls : [];
